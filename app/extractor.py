@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import html
 import json
 import mimetypes
-import os
+import re
 import shutil
 import subprocess
 import sys
@@ -18,7 +19,7 @@ from urllib.parse import urlparse
 import httpx
 import yt_dlp
 
-from .security import sanitize_filename, validate_cdn_image_url, validate_format_id
+from .security import sanitize_filename, validate_cdn_image_url, validate_format_id, validate_media_url
 
 HAS_FFMPEG: bool = bool(shutil.which("ffmpeg"))
 
@@ -29,7 +30,17 @@ BROWSER_USER_AGENT = (
 )
 
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".heic")
+AUDIO_ONLY_EXTENSIONS = ("m4a", "mp3", "aac", "opus", "ogg", "wav", "flac", "weba")
 MAX_IMAGE_BYTES = 25 * 1024 * 1024  # 25 MB per image
+
+META_TAG_RE = re.compile(
+    r'<meta\s+[^>]*?(?:property|name)=["\']([^"\']+)["\'][^>]*?content=["\']([^"\']+)["\']',
+    re.IGNORECASE,
+)
+META_TAG_REV_RE = re.compile(
+    r'<meta\s+[^>]*?content=["\']([^"\']+)["\'][^>]*?(?:property|name)=["\']([^"\']+)["\']',
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -76,10 +87,33 @@ def _is_watermarked(fmt: dict[str, Any]) -> bool:
     desc = str(fmt.get("format") or "").lower()
     if "watermark" in fid or "watermark" in note or "watermark" in desc:
         return True
-    # TikTok extractor labels watermarked download_addr streams explicitly
     if fid.startswith("download_addr"):
         return True
     return False
+
+
+def _is_video_format(fmt: dict[str, Any]) -> bool:
+    """Return True if format is a video stream (including unknown vcodec progressive MP4 like Facebook sd/hd)."""
+    if not fmt.get("url"):
+        return False
+    protocol = str(fmt.get("protocol") or "").lower()
+    if protocol in ("mhtml", "storyboard"):
+        return False
+
+    vcodec = fmt.get("vcodec")
+    if vcodec == "none":
+        return False
+
+    ext = str(fmt.get("ext") or "").lower()
+    if vcodec is None and ext in AUDIO_ONLY_EXTENSIONS:
+        return False
+
+    return True
+
+
+def _has_audio_track(fmt: dict[str, Any]) -> bool:
+    """Return True if format includes audio (acodec None usually means progressive video+audio)."""
+    return fmt.get("acodec") != "none"
 
 
 def _pick_thumbnail(info: dict[str, Any]) -> str:
@@ -113,13 +147,7 @@ def _extract_video_formats(info: dict[str, Any]) -> list[FormatOption]:
     if not raw_formats and info.get("url"):
         raw_formats = [info]
 
-    video_candidates = [
-        f
-        for f in raw_formats
-        if f.get("url")
-        and f.get("vcodec") not in (None, "none")
-        and f.get("protocol") not in ("mhtml", "storyboard")
-    ]
+    video_candidates = [f for f in raw_formats if _is_video_format(f)]
 
     # Prefer non-watermarked streams if any exist
     non_wm = [f for f in video_candidates if not _is_watermarked(f)]
@@ -127,20 +155,24 @@ def _extract_video_formats(info: dict[str, Any]) -> list[FormatOption]:
 
     # If FFmpeg is missing, prefer progressive streams (video + audio together)
     if not HAS_FFMPEG:
-        progressive = [f for f in pool if f.get("acodec") not in (None, "none")]
+        progressive = [f for f in pool if _has_audio_track(f)]
         if progressive:
             pool = progressive
 
-    # Group by resolution height and pick the most compatible best stream per height
-    by_height: dict[int, dict[str, Any]] = {}
+    # Group by resolution height (or format_id key for unknown-height Facebook sd/hd streams)
+    grouped: dict[tuple[int, str], dict[str, Any]] = {}
     for fmt in pool:
         height = int(fmt.get("height") or 0)
+        fid = str(fmt.get("format_id") or "")
         ext = str(fmt.get("ext") or "mp4").lower()
         vcodec = str(fmt.get("vcodec") or "").lower()
-        has_audio = fmt.get("acodec") not in (None, "none")
+        has_audio = _has_audio_track(fmt)
         is_mp4 = ext == "mp4"
         is_h264 = vcodec.startswith("avc") or "h264" in vcodec
         tbr = float(fmt.get("tbr") or fmt.get("vbr") or 0)
+
+        # Keep distinct labels for sd/hd when height is missing (common on Facebook)
+        group_key = (height, "" if height > 0 else fid.lower())
 
         score = (
             1 if not _is_watermarked(fmt) else 0,
@@ -150,25 +182,38 @@ def _extract_video_formats(info: dict[str, Any]) -> list[FormatOption]:
             tbr,
         )
 
-        prev = by_height.get(height)
+        prev = grouped.get(group_key)
         if prev is None or score > prev["_score"]:
-            by_height[height] = {**fmt, "_score": score}
+            grouped[group_key] = {**fmt, "_score": score}
+
+    def sort_key(item: tuple[tuple[int, str], dict[str, Any]]) -> tuple[int, int, float]:
+        (height, tag), fmt = item
+        hd_bonus = 1 if "hd" in tag else 0
+        tbr = float(fmt.get("tbr") or fmt.get("vbr") or 0)
+        return (height, hd_bonus, tbr)
 
     options: list[FormatOption] = []
-    for height in sorted(by_height.keys(), reverse=True):
-        fmt = by_height[height]
+    for (height, _), fmt in sorted(grouped.items(), key=sort_key, reverse=True):
         fid = str(fmt.get("format_id") or "")
         if not fid:
             continue
-        has_audio = fmt.get("acodec") not in (None, "none")
+        has_audio = _has_audio_track(fmt)
         if not has_audio and not HAS_FFMPEG:
             continue
 
-        quality_tag = f"{height}p" if height > 0 else "Video gốc"
-        if height >= 1080:
-            quality_tag += " Full HD"
-        elif height >= 720:
-            quality_tag += " HD"
+        note = str(fmt.get("format_note") or "").strip()
+        if height > 0:
+            quality_tag = f"{height}p"
+            if height >= 1080:
+                quality_tag += " Full HD"
+            elif height >= 720:
+                quality_tag += " HD"
+        elif "hd" in fid.lower() or "hd" in note.lower():
+            quality_tag = "HD"
+        elif "sd" in fid.lower() or "sd" in note.lower():
+            quality_tag = "SD"
+        else:
+            quality_tag = note or "Video gốc"
 
         codec = _codec_label(str(fmt.get("vcodec") or ""))
         size = fmt.get("filesize") or fmt.get("filesize_approx")
@@ -189,7 +234,7 @@ def _extract_video_formats(info: dict[str, Any]) -> list[FormatOption]:
             )
         )
 
-    # Always add a smart default option at top if we found no discrete height options but video exists
+    # Always provide a smart best fallback if video candidates exist
     if not options and pool:
         options.append(
             FormatOption(
@@ -202,7 +247,7 @@ def _extract_video_formats(info: dict[str, Any]) -> list[FormatOption]:
         )
 
     # Add audio extraction option if any audio exists in formats
-    has_any_audio = any(f.get("acodec") not in (None, "none") for f in raw_formats)
+    has_any_audio = any(_has_audio_track(f) for f in raw_formats)
     if has_any_audio or options:
         audio_ext = "mp3" if HAS_FFMPEG else "m4a"
         audio_label = "MP3 Âm thanh (192kbps)" if HAS_FFMPEG else "M4A Âm thanh gốc"
@@ -304,6 +349,58 @@ def _extract_images_with_gallery_dl(url: str) -> tuple[list[ImageItem], str, str
     return images, title.strip(), author.strip()
 
 
+def _extract_public_opengraph(url: str) -> tuple[list[ImageItem], str]:
+    """Lightweight fallback reading standard public OpenGraph og:image meta tags."""
+    current_url = url
+    resp: httpx.Response | None = None
+    try:
+        with httpx.Client(follow_redirects=False, timeout=12.0) as client:
+            for _ in range(4):
+                validate_media_url(current_url)
+                resp = client.get(
+                    current_url,
+                    headers={
+                        "User-Agent": BROWSER_USER_AGENT,
+                        "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8",
+                    },
+                )
+                if resp.is_redirect and resp.headers.get("location"):
+                    current_url = str(resp.url.join(resp.headers["location"]))
+                    continue
+                break
+        if resp is None or resp.status_code != 200 or "text/html" not in resp.headers.get("content-type", ""):
+            return [], ""
+    except (httpx.HTTPError, ValueError):
+        return [], ""
+
+    text = resp.text[:200_000]
+    tags: dict[str, list[str]] = {}
+    for key, val in META_TAG_RE.findall(text):
+        tags.setdefault(key.lower(), []).append(html.unescape(val))
+    for val, key in META_TAG_REV_RE.findall(text):
+        tags.setdefault(key.lower(), []).append(html.unescape(val))
+
+    title = (tags.get("og:title") or tags.get("twitter:title") or [""])[0].strip()
+    images: list[ImageItem] = []
+    seen: set[str] = set()
+
+    for raw_img in tags.get("og:image", []) + tags.get("twitter:image", []):
+        if not raw_img or raw_img in seen:
+            continue
+        # Skip generic platform favicon/logo placeholders
+        lower_img = raw_img.lower()
+        if any(skip in lower_img for skip in ("rsrc.php", "static.cdninstagram.com/rsrc", "fb_icon")):
+            continue
+        try:
+            validate_cdn_image_url(raw_img)
+        except ValueError:
+            continue
+        seen.add(raw_img)
+        images.append(ImageItem(url=raw_img, ext="jpg"))
+
+    return images, title
+
+
 def _should_probe_images(url: str, platform: str, found_videos: bool) -> bool:
     """Decide whether to also query gallery-dl for photo/carousel extraction."""
     lower = url.lower()
@@ -313,13 +410,40 @@ def _should_probe_images(url: str, platform: str, found_videos: bool) -> bool:
         return True
     if platform == "instagram" and "/p/" in lower:
         return True
-    if platform == "facebook" and any(k in lower for k in ("/photo", "/posts/", "story_fbid")):
+    if platform == "facebook" and any(k in lower for k in ("/photo", "/posts/", "/share/p/", "story_fbid")):
         return True
     return False
 
 
+def _format_user_error(platform: str, raw_error: str | None) -> str:
+    """Convert raw extractor error into a clear Vietnamese message."""
+    err_lower = (raw_error or "").lower()
+    platform_label = platform.capitalize()
+
+    if any(k in err_lower for k in ("login", "logged-in", "cookies", "rate-limit", "rate limit", "not granting access")):
+        return (
+            f"{platform_label} đang yêu cầu đăng nhập hoặc chặn IP máy chủ đám mây với đường dẫn này. "
+            "Nếu đây là bài công khai, anh có thể thử chạy bản cục bộ trên máy Mac (start.command) "
+            "hoặc thử lại bằng link trực tiếp của bài viết."
+        )
+    if "no video" in err_lower or "unsupported url" in err_lower:
+        return (
+            f"Không tìm thấy video/ảnh công khai ở đường dẫn {platform_label} này. "
+            "Hãy đảm bảo bài viết ở chế độ Công khai (Public) và copy đúng link bài viết/Reels."
+        )
+    if "private" in err_lower or "unavailable" in err_lower:
+        return f"Nội dung {platform_label} này đang ở chế độ riêng tư hoặc đã bị gỡ."
+
+    return (
+        f"Không thể lấy nội dung từ đường dẫn {platform_label} này. "
+        "Hãy kiểm tra lại bài viết có đang ở chế độ công khai (Public) hay không."
+    )
+
+
 def analyze_url(url: str, platform: str) -> MediaAnalysis:
     """Analyze a public social media URL and return preview metadata, video formats, and/or images."""
+    # Do NOT override http_headers globally: yt-dlp manages optimal per-platform headers
+    # (critical for Instagram and Facebook extractors).
     ydl_opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
@@ -327,7 +451,6 @@ def analyze_url(url: str, platform: str) -> MediaAnalysis:
         "skip_download": True,
         "socket_timeout": 20,
         "retries": 2,
-        "http_headers": {"User-Agent": BROWSER_USER_AGENT},
     }
 
     info: dict[str, Any] | None = None
@@ -337,9 +460,8 @@ def analyze_url(url: str, platform: str) -> MediaAnalysis:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             extracted = ydl.extract_info(url, download=False)
             if isinstance(extracted, dict):
-                # If a carousel/playlist entry list is returned, inspect first entry
                 if extracted.get("_type") == "playlist" and extracted.get("entries"):
-                    entries = [e for e in extracted["entries"] if isinstance(e, dict)]
+                    entries = [e for e in list(extracted["entries"])[:5] if isinstance(e, dict)]
                     if entries:
                         info = entries[0]
                 else:
@@ -375,17 +497,17 @@ def analyze_url(url: str, platform: str) -> MediaAnalysis:
         if not thumbnail and images:
             thumbnail = images[0].url
 
+        # Fallback to public OpenGraph og:image if neither yt-dlp nor gallery-dl returned media
+        if not formats and not images and platform in ("facebook", "instagram", "threads", "tiktok"):
+            og_images, og_title = _extract_public_opengraph(url)
+            if og_images:
+                images = og_images
+                thumbnail = thumbnail or og_images[0].url
+                if not title and og_title:
+                    title = og_title
+
     if not formats and not images:
-        hint = (
-            "Không thể lấy nội dung từ đường dẫn này. "
-            "Hãy kiểm tra lại bài viết có đang ở chế độ công khai (Public) hay không."
-        )
-        if ydl_error and "login" in ydl_error.lower():
-            hint = (
-                "Bài viết này yêu cầu đăng nhập hoặc ở chế độ riêng tư. "
-                "Công cụ chỉ hỗ trợ nội dung công khai."
-            )
-        raise ValueError(hint)
+        raise ValueError(_format_user_error(platform, ydl_error))
 
     if not title:
         title = f"{platform.capitalize()} Media"
@@ -424,7 +546,6 @@ def download_video_or_audio(
         "socket_timeout": 25,
         "retries": 2,
         "outtmpl": str(tmpdir / "media.%(ext)s"),
-        "http_headers": {"User-Agent": BROWSER_USER_AGENT},
     }
 
     if media_type == "audio" or safe_fid == "audio_best":
@@ -464,6 +585,9 @@ def download_video_or_audio(
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
+            if isinstance(info, dict) and info.get("_type") == "playlist" and info.get("entries"):
+                entries = [e for e in list(info["entries"])[:1] if isinstance(e, dict)]
+                info = entries[0] if entries else info
             title = str((info or {}).get("title") or "media")
 
         files = [
@@ -474,7 +598,6 @@ def download_video_or_audio(
         if not files:
             raise ValueError("Không tạo được tệp tải xuống.")
 
-        # Choose largest output file (the merged/final output)
         output_file = max(files, key=lambda p: p.stat().st_size)
         ext = output_file.suffix.lstrip(".") or ("mp3" if media_type == "audio" else "mp4")
         clean_name = f"{sanitize_filename(title)}.{ext}"
@@ -498,7 +621,6 @@ async def fetch_cdn_image(image_url: str) -> tuple[bytes, str, str]:
             if resp.status_code != 200:
                 raise ValueError(f"Không thể tải ảnh (mã lỗi {resp.status_code}).")
 
-            # Re-validate final redirect host to prevent open-redirect SSRF
             final_url = str(resp.url)
             validate_cdn_image_url(final_url)
 
