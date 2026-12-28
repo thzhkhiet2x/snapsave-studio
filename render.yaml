@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: snapsave-studio
+    runtime: docker
+    region: singapore
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    autoDeploy: true
