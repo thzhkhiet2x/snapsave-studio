@@ -1,4 +1,4 @@
-"""Media metadata extraction & download helpers using yt-dlp and gallery-dl."""
+"""Media metadata extraction & download helpers using yt-dlp, gallery-dl, and public embeds."""
 
 from __future__ import annotations
 
@@ -19,7 +19,12 @@ from urllib.parse import urlparse
 import httpx
 import yt_dlp
 
-from .security import sanitize_filename, validate_cdn_image_url, validate_format_id, validate_media_url
+from .security import (
+    sanitize_filename,
+    validate_cdn_image_url,
+    validate_format_id,
+    validate_media_url,
+)
 
 HAS_FFMPEG: bool = bool(shutil.which("ffmpeg"))
 
@@ -32,6 +37,7 @@ BROWSER_USER_AGENT = (
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".heic")
 AUDIO_ONLY_EXTENSIONS = ("m4a", "mp3", "aac", "opus", "ogg", "wav", "flac", "weba")
 MAX_IMAGE_BYTES = 25 * 1024 * 1024  # 25 MB per image
+MAX_DIRECT_VIDEO_BYTES = 200 * 1024 * 1024  # 200 MB cap for direct embed stream
 
 META_TAG_RE = re.compile(
     r'<meta\s+[^>]*?(?:property|name)=["\']([^"\']+)["\'][^>]*?content=["\']([^"\']+)["\']',
@@ -39,6 +45,10 @@ META_TAG_RE = re.compile(
 )
 META_TAG_REV_RE = re.compile(
     r'<meta\s+[^>]*?content=["\']([^"\']+)["\'][^>]*?(?:property|name)=["\']([^"\']+)["\']',
+    re.IGNORECASE,
+)
+IG_SHORTCODE_RE = re.compile(
+    r"instagram\.com/(?:[^/]+/)?(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)",
     re.IGNORECASE,
 )
 
@@ -141,6 +151,59 @@ def _codec_label(vcodec: str) -> str:
     return ""
 
 
+def _resolve_share_url(url: str, platform: str) -> str:
+    """Resolve mobile short/share redirect URLs (vt.tiktok.com, instagram.com/share/, facebook.com/share/, fb.watch).
+
+    Validates every redirect hop against the allowed social domains and stops before login pages.
+    """
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    path = parsed.path.lower()
+
+    needs_resolve = (
+        "/share/" in path
+        or host.startswith(("vt.tiktok.", "vm.tiktok."))
+        or host in ("fb.watch", "instagr.am")
+    )
+
+    resolved = url
+    if needs_resolve:
+        current = url
+        try:
+            with httpx.Client(follow_redirects=False, timeout=10.0) as client:
+                for _ in range(5):
+                    validate_media_url(current)
+                    resp = client.get(
+                        current,
+                        headers={
+                            "User-Agent": BROWSER_USER_AGENT,
+                            "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.8",
+                        },
+                    )
+                    if resp.is_redirect and resp.headers.get("location"):
+                        nxt = str(resp.url.join(resp.headers["location"]))
+                        nxt_path = urlparse(nxt).path.lower()
+                        if any(k in nxt_path for k in ("/accounts/login", "/login", "/checkpoint")):
+                            break
+                        validate_media_url(nxt)
+                        current = nxt
+                        resolved = nxt
+                        continue
+                    break
+        except (httpx.HTTPError, ValueError):
+            pass
+
+    # Clean canonical Instagram post/reel URL (removes noisy mobile ?igsh=... params)
+    if platform == "instagram":
+        match = IG_SHORTCODE_RE.search(resolved)
+        if match:
+            shortcode = match.group(1)
+            kind = "reel" if "/reel" in resolved.lower() else "p"
+            return f"https://www.instagram.com/{kind}/{shortcode}/"
+
+    return resolved
+
+
 def _extract_video_formats(info: dict[str, Any]) -> list[FormatOption]:
     """Build clean, deduplicated video & audio download options preferring non-watermarked streams."""
     raw_formats = info.get("formats") or []
@@ -159,7 +222,6 @@ def _extract_video_formats(info: dict[str, Any]) -> list[FormatOption]:
         if progressive:
             pool = progressive
 
-    # Group by resolution height (or format_id key for unknown-height Facebook sd/hd streams)
     grouped: dict[tuple[int, str], dict[str, Any]] = {}
     for fmt in pool:
         height = int(fmt.get("height") or 0)
@@ -171,7 +233,6 @@ def _extract_video_formats(info: dict[str, Any]) -> list[FormatOption]:
         is_h264 = vcodec.startswith("avc") or "h264" in vcodec
         tbr = float(fmt.get("tbr") or fmt.get("vbr") or 0)
 
-        # Keep distinct labels for sd/hd when height is missing (common on Facebook)
         group_key = (height, "" if height > 0 else fid.lower())
 
         score = (
@@ -234,7 +295,6 @@ def _extract_video_formats(info: dict[str, Any]) -> list[FormatOption]:
             )
         )
 
-    # Always provide a smart best fallback if video candidates exist
     if not options and pool:
         options.append(
             FormatOption(
@@ -246,7 +306,6 @@ def _extract_video_formats(info: dict[str, Any]) -> list[FormatOption]:
             )
         )
 
-    # Add audio extraction option if any audio exists in formats
     has_any_audio = any(_has_audio_track(f) for f in raw_formats)
     if has_any_audio or options:
         audio_ext = "mp3" if HAS_FFMPEG else "m4a"
@@ -349,6 +408,102 @@ def _extract_images_with_gallery_dl(url: str) -> tuple[list[ImageItem], str, str
     return images, title.strip(), author.strip()
 
 
+def _unescape_ig_url(raw: str) -> str:
+    """Decode JSON-escaped / HTML-escaped CDN URLs from Instagram public embed HTML."""
+    s = raw.replace("\\/", "/").replace("\\u0026", "&").replace("\\u0025", "%")
+    return html.unescape(s).strip()
+
+
+def _extract_instagram_public_embed(url: str) -> dict[str, Any]:
+    """Read Instagram's official public embed page (/p/<shortcode>/embed/captioned/).
+
+    Works strictly on public posts that Instagram allows embedding; private posts return no media.
+    """
+    match = IG_SHORTCODE_RE.search(url)
+    if not match:
+        return {}
+
+    shortcode = match.group(1)
+    embed_url = f"https://www.instagram.com/p/{shortcode}/embed/captioned/"
+
+    try:
+        resp = httpx.get(
+            embed_url,
+            follow_redirects=True,
+            timeout=15.0,
+            headers={
+                "User-Agent": BROWSER_USER_AGENT,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+        )
+        if resp.status_code != 200:
+            return {}
+    except httpx.HTTPError:
+        return {}
+
+    body = resp.text
+    images: list[ImageItem] = []
+    seen_images: set[str] = set()
+    video_url = ""
+    title = ""
+    author = ""
+
+    def add_image(raw_url: str) -> None:
+        cleaned = _unescape_ig_url(raw_url)
+        if not cleaned or cleaned in seen_images:
+            return
+        lower = cleaned.lower()
+        if any(skip in lower for skip in ("rsrc.php", "s150x150", "profile_pic", "static.cdninstagram")):
+            return
+        try:
+            validate_cdn_image_url(cleaned)
+        except ValueError:
+            return
+        seen_images.add(cleaned)
+        images.append(ImageItem(url=cleaned, ext="jpg"))
+
+    # 1. Extract carousel / video JSON embedded inside the public embed script if present
+    for raw_vid in re.findall(r'"video_url"\s*:\s*"([^"]+)"', body):
+        cand = _unescape_ig_url(raw_vid)
+        try:
+            validate_cdn_image_url(cand)
+            video_url = cand
+            break
+        except ValueError:
+            continue
+
+    for raw_disp in re.findall(r'"display_url"\s*:\s*"([^"]+)"', body):
+        add_image(raw_disp)
+
+    # 2. Extract main EmbeddedMediaImage src from the public embed HTML
+    for img_tag in re.findall(r'<img\b[^>]*class="[^"]*EmbeddedMediaImage[^"]*"[^>]*>', body, re.IGNORECASE):
+        src_m = re.search(r'src="([^"]+)"', img_tag)
+        if src_m:
+            add_image(src_m.group(1))
+
+    # 3. Extract username & caption from embed markup
+    user_m = re.search(r'class="UsernameText"[^>]*>([^<]+)<', body)
+    if user_m:
+        author = html.unescape(user_m.group(1)).strip()
+
+    cap_m = re.search(r'class="Caption"[^>]*>(.*?)<div class="CaptionComments"', body, re.DOTALL)
+    if cap_m:
+        raw_cap = re.sub(r"<[^>]+>", " ", cap_m.group(1))
+        raw_cap = re.sub(r"\s+", " ", html.unescape(raw_cap)).strip()
+        if author and raw_cap.startswith(author):
+            raw_cap = raw_cap[len(author):].strip()
+        title = raw_cap
+
+    return {
+        "images": images,
+        "video_url": video_url,
+        "title": title,
+        "author": author,
+        "thumbnail": images[0].url if images else "",
+    }
+
+
 def _extract_public_opengraph(url: str) -> tuple[list[ImageItem], str]:
     """Lightweight fallback reading standard public OpenGraph og:image meta tags."""
     current_url = url
@@ -387,7 +542,6 @@ def _extract_public_opengraph(url: str) -> tuple[list[ImageItem], str]:
     for raw_img in tags.get("og:image", []) + tags.get("twitter:image", []):
         if not raw_img or raw_img in seen:
             continue
-        # Skip generic platform favicon/logo placeholders
         lower_img = raw_img.lower()
         if any(skip in lower_img for skip in ("rsrc.php", "static.cdninstagram.com/rsrc", "fb_icon")):
             continue
@@ -401,10 +555,10 @@ def _extract_public_opengraph(url: str) -> tuple[list[ImageItem], str]:
     return images, title
 
 
-def _should_probe_images(url: str, platform: str, found_videos: bool) -> bool:
-    """Decide whether to also query gallery-dl for photo/carousel extraction."""
+def _should_probe_images(url: str, platform: str, has_video: bool) -> bool:
+    """Decide whether to also probe for photo/carousel extraction."""
     lower = url.lower()
-    if not found_videos:
+    if not has_video:
         return True
     if platform == "tiktok" and "/photo/" in lower:
         return True
@@ -442,8 +596,8 @@ def _format_user_error(platform: str, raw_error: str | None) -> str:
 
 def analyze_url(url: str, platform: str) -> MediaAnalysis:
     """Analyze a public social media URL and return preview metadata, video formats, and/or images."""
-    # Do NOT override http_headers globally: yt-dlp manages optimal per-platform headers
-    # (critical for Instagram and Facebook extractors).
+    resolved_url = _resolve_share_url(url, platform)
+
     ydl_opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
@@ -458,7 +612,7 @@ def analyze_url(url: str, platform: str) -> MediaAnalysis:
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            extracted = ydl.extract_info(url, download=False)
+            extracted = ydl.extract_info(resolved_url, download=False)
             if isinstance(extracted, dict):
                 if extracted.get("_type") == "playlist" and extracted.get("entries"):
                     entries = [e for e in list(extracted["entries"])[:5] if isinstance(e, dict)]
@@ -486,9 +640,11 @@ def analyze_url(url: str, platform: str) -> MediaAnalysis:
         if isinstance(raw_dur, (int, float)) and raw_dur > 0:
             duration = int(round(raw_dur))
 
+    has_video = any(f.media_type == "video" for f in formats)
     images: list[ImageItem] = []
-    if _should_probe_images(url, platform, found_videos=bool(formats)):
-        g_images, g_title, g_author = _extract_images_with_gallery_dl(url)
+
+    if _should_probe_images(resolved_url, platform, has_video=has_video):
+        g_images, g_title, g_author = _extract_images_with_gallery_dl(resolved_url)
         images = g_images
         if not title and g_title:
             title = g_title
@@ -497,9 +653,36 @@ def analyze_url(url: str, platform: str) -> MediaAnalysis:
         if not thumbnail and images:
             thumbnail = images[0].url
 
-        # Fallback to public OpenGraph og:image if neither yt-dlp nor gallery-dl returned media
-        if not formats and not images and platform in ("facebook", "instagram", "threads", "tiktok"):
-            og_images, og_title = _extract_public_opengraph(url)
+        # Instagram official public embed fallback (great for public photos, carousels & Reels on cloud IPs)
+        if platform == "instagram" and (not has_video or not images):
+            embed_data = _extract_instagram_public_embed(resolved_url)
+            if embed_data:
+                if not images and embed_data.get("images"):
+                    images = embed_data["images"]
+                if not has_video and embed_data.get("video_url"):
+                    formats.insert(
+                        0,
+                        FormatOption(
+                            format_id="embed_video",
+                            label="MP4 Video gốc Instagram (Không watermark)",
+                            ext="mp4",
+                            media_type="video",
+                            has_audio=True,
+                            codec="H.264",
+                            no_watermark=True,
+                        ),
+                    )
+                    has_video = True
+                if not thumbnail and embed_data.get("thumbnail"):
+                    thumbnail = embed_data["thumbnail"]
+                if not title and embed_data.get("title"):
+                    title = embed_data["title"]
+                if not author and embed_data.get("author"):
+                    author = embed_data["author"]
+
+        # OpenGraph fallback for public photo posts
+        if not has_video and not images and platform in ("facebook", "instagram", "threads", "tiktok"):
+            og_images, og_title = _extract_public_opengraph(resolved_url)
             if og_images:
                 images = og_images
                 thumbnail = thumbnail or og_images[0].url
@@ -516,7 +699,7 @@ def analyze_url(url: str, platform: str) -> MediaAnalysis:
 
     return MediaAnalysis(
         platform=platform,
-        url=url,
+        url=resolved_url,
         title=title,
         author=author,
         thumbnail=thumbnail,
@@ -525,6 +708,35 @@ def analyze_url(url: str, platform: str) -> MediaAnalysis:
         formats=formats,
         images=images,
     )
+
+
+def _download_instagram_embed_video(url: str, tmpdir: Path) -> tuple[Path, str, str]:
+    """Download a validated public Instagram embed video stream to tmpdir."""
+    resolved = _resolve_share_url(url, "instagram")
+    embed_data = _extract_instagram_public_embed(resolved)
+    video_url = embed_data.get("video_url") or ""
+    if not video_url:
+        raise ValueError("Không lấy được luồng video từ trang nhúng công khai của Instagram.")
+
+    validate_cdn_image_url(video_url)
+    out_path = tmpdir / "instagram_video.mp4"
+    total = 0
+
+    with httpx.Client(follow_redirects=True, timeout=30.0) as client:
+        with client.stream("GET", video_url, headers={"User-Agent": BROWSER_USER_AGENT}) as resp:
+            if resp.status_code != 200:
+                raise ValueError(f"Không thể tải video Instagram (mã lỗi {resp.status_code}).")
+            validate_cdn_image_url(str(resp.url))
+            with out_path.open("wb") as fh:
+                for chunk in resp.iter_bytes(chunk_size=65536):
+                    total += len(chunk)
+                    if total > MAX_DIRECT_VIDEO_BYTES:
+                        raise ValueError("Dung lượng video vượt quá giới hạn 200MB.")
+                    fh.write(chunk)
+
+    title = embed_data.get("title") or embed_data.get("author") or "instagram_video"
+    clean_name = f"{sanitize_filename(title)}.mp4"
+    return out_path, clean_name, "video/mp4"
 
 
 def download_video_or_audio(
@@ -539,52 +751,59 @@ def download_video_or_audio(
     safe_fid = validate_format_id(format_id)
     tmpdir = Path(tempfile.mkdtemp(prefix="smd_"))
 
-    ydl_opts: dict[str, Any] = {
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "socket_timeout": 25,
-        "retries": 2,
-        "outtmpl": str(tmpdir / "media.%(ext)s"),
-    }
-
-    if media_type == "audio" or safe_fid == "audio_best":
-        if HAS_FFMPEG:
-            ydl_opts["format"] = "bestaudio/best"
-            ydl_opts["postprocessors"] = [
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": "192",
-                }
-            ]
-        else:
-            ydl_opts["format"] = "bestaudio[ext=m4a]/bestaudio/best"
-    else:
-        if safe_fid and safe_fid != "best_nowm":
-            if HAS_FFMPEG:
-                ydl_opts["format"] = f"{safe_fid}+bestaudio[ext=m4a]/{safe_fid}+bestaudio/{safe_fid}"
-                ydl_opts["merge_output_format"] = "mp4"
-            else:
-                ydl_opts["format"] = safe_fid
-        else:
-            if HAS_FFMPEG:
-                ydl_opts["format"] = (
-                    "bv*[ext=mp4][format_id!*=watermark][format_note!*=watermark]+ba[ext=m4a]/"
-                    "b[ext=mp4][format_id!*=watermark][format_note!*=watermark]/"
-                    "bv*[format_id!*=watermark]+ba/"
-                    "b[format_id!*=watermark]/best"
-                )
-                ydl_opts["merge_output_format"] = "mp4"
-            else:
-                ydl_opts["format"] = (
-                    "b[ext=mp4][format_id!*=watermark][format_note!*=watermark]/"
-                    "b[format_id!*=watermark]/best[ext=mp4]/best"
-                )
-
     try:
+        if safe_fid == "embed_video":
+            file_path, clean_name, mime_type = _download_instagram_embed_video(url, tmpdir)
+            return file_path, clean_name, mime_type, tmpdir
+
+        _, platform = validate_media_url(url)
+        resolved_url = _resolve_share_url(url, platform)
+
+        ydl_opts: dict[str, Any] = {
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "socket_timeout": 25,
+            "retries": 2,
+            "outtmpl": str(tmpdir / "media.%(ext)s"),
+        }
+
+        if media_type == "audio" or safe_fid == "audio_best":
+            if HAS_FFMPEG:
+                ydl_opts["format"] = "bestaudio/best"
+                ydl_opts["postprocessors"] = [
+                    {
+                        "key": "FFmpegExtractAudio",
+                        "preferredcodec": "mp3",
+                        "preferredquality": "192",
+                    }
+                ]
+            else:
+                ydl_opts["format"] = "bestaudio[ext=m4a]/bestaudio/best"
+        else:
+            if safe_fid and safe_fid != "best_nowm":
+                if HAS_FFMPEG:
+                    ydl_opts["format"] = f"{safe_fid}+bestaudio[ext=m4a]/{safe_fid}+bestaudio/{safe_fid}"
+                    ydl_opts["merge_output_format"] = "mp4"
+                else:
+                    ydl_opts["format"] = safe_fid
+            else:
+                if HAS_FFMPEG:
+                    ydl_opts["format"] = (
+                        "bv*[ext=mp4][format_id!*=watermark][format_note!*=watermark]+ba[ext=m4a]/"
+                        "b[ext=mp4][format_id!*=watermark][format_note!*=watermark]/"
+                        "bv*[format_id!*=watermark]+ba/"
+                        "b[format_id!*=watermark]/best"
+                    )
+                    ydl_opts["merge_output_format"] = "mp4"
+                else:
+                    ydl_opts["format"] = (
+                        "b[ext=mp4][format_id!*=watermark][format_note!*=watermark]/"
+                        "b[format_id!*=watermark]/best[ext=mp4]/best"
+                    )
+
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
+            info = ydl.extract_info(resolved_url, download=True)
             if isinstance(info, dict) and info.get("_type") == "playlist" and info.get("entries"):
                 entries = [e for e in list(info["entries"])[:1] if isinstance(e, dict)]
                 info = entries[0] if entries else info
