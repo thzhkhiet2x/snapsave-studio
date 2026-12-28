@@ -14,7 +14,7 @@ import zipfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import httpx
 import yt_dlp
@@ -184,6 +184,16 @@ def _resolve_share_url(url: str, platform: str) -> str:
                         nxt = str(resp.url.join(resp.headers["location"]))
                         nxt_path = urlparse(nxt).path.lower()
                         if any(k in nxt_path for k in ("/accounts/login", "/login", "/checkpoint")):
+                            if platform == "instagram":
+                                next_vals = parse_qs(urlparse(nxt).query).get("next") or []
+                                if next_vals:
+                                    candidate = unquote(next_vals[0])
+                                    if candidate.startswith("/"):
+                                        candidate = "https://www.instagram.com" + candidate
+                                    m_next = IG_SHORTCODE_RE.search(candidate)
+                                    if m_next:
+                                        kind = "reel" if "/reel" in candidate.lower() else "p"
+                                        resolved = f"https://www.instagram.com/{kind}/{m_next.group(1)}/"
                             break
                         validate_media_url(nxt)
                         current = nxt
@@ -414,6 +424,21 @@ def _unescape_ig_url(raw: str) -> str:
     return html.unescape(s).strip()
 
 
+def _parse_ig_context_json(body: str) -> dict[str, Any]:
+    """Parse Instagram's double-encoded contextJSON inside /embed/captioned/ HTML."""
+    m = re.search(r'"contextJSON"\s*:\s*"((?:\\.|[^"\\])*)"', body)
+    if not m:
+        return {}
+    try:
+        unescaped = json.loads(f'"{m.group(1)}"')
+        data = json.loads(unescaped)
+        if isinstance(data, dict):
+            return data
+    except (json.JSONDecodeError, TypeError):
+        pass
+    return {}
+
+
 def _extract_instagram_public_embed(url: str) -> dict[str, Any]:
     """Read Instagram's official public embed page (/p/<shortcode>/embed/captioned/).
 
@@ -446,8 +471,10 @@ def _extract_instagram_public_embed(url: str) -> dict[str, Any]:
     images: list[ImageItem] = []
     seen_images: set[str] = set()
     video_url = ""
+    thumbnail = ""
     title = ""
     author = ""
+    is_single_video = False
 
     def add_image(raw_url: str) -> None:
         cleaned = _unescape_ig_url(raw_url)
@@ -463,44 +490,113 @@ def _extract_instagram_public_embed(url: str) -> dict[str, Any]:
         seen_images.add(cleaned)
         images.append(ImageItem(url=cleaned, ext="jpg"))
 
-    # 1. Extract carousel / video JSON embedded inside the public embed script if present
-    for raw_vid in re.findall(r'"video_url"\s*:\s*"([^"]+)"', body):
-        cand = _unescape_ig_url(raw_vid)
+    def set_video(raw_url: str) -> None:
+        nonlocal video_url
+        if video_url or not raw_url:
+            return
+        cand = _unescape_ig_url(raw_url)
         try:
             validate_cdn_image_url(cand)
             video_url = cand
-            break
         except ValueError:
-            continue
+            pass
 
-    for raw_disp in re.findall(r'"display_url"\s*:\s*"([^"]+)"', body):
-        add_image(raw_disp)
+    # 1. Parse structured contextJSON (double-encoded JSON inside Instagram embed script)
+    ctx_data = _parse_ig_context_json(body)
+    media_obj = (
+        ctx_data.get("context", {}).get("media")
+        or ctx_data.get("gql_data", {}).get("shortcode_media")
+        or {}
+    )
+    if isinstance(media_obj, dict) and media_obj:
+        owner = media_obj.get("owner")
+        if isinstance(owner, dict) and owner.get("username"):
+            author = str(owner["username"])
+        if isinstance(media_obj.get("caption"), str):
+            title = media_obj["caption"].strip()
+        elif isinstance(media_obj.get("edge_media_to_caption"), dict):
+            cap_edges = media_obj["edge_media_to_caption"].get("edges") or []
+            if cap_edges and isinstance(cap_edges[0], dict):
+                title = str(cap_edges[0].get("node", {}).get("text") or "").strip()
 
-    # 2. Extract main EmbeddedMediaImage src from the public embed HTML
-    for img_tag in re.findall(r'<img\b[^>]*class="[^"]*EmbeddedMediaImage[^"]*"[^>]*>', body, re.IGNORECASE):
-        src_m = re.search(r'src="([^"]+)"', img_tag)
-        if src_m:
-            add_image(src_m.group(1))
+        sidecar = media_obj.get("edge_sidecar_to_children")
+        sidecar_edges = sidecar.get("edges") if isinstance(sidecar, dict) else None
+        if isinstance(sidecar_edges, list) and sidecar_edges:
+            for edge in sidecar_edges:
+                node = edge.get("node") if isinstance(edge, dict) else None
+                if not isinstance(node, dict):
+                    continue
+                if node.get("video_url"):
+                    set_video(str(node["video_url"]))
+                if node.get("display_url"):
+                    add_image(str(node["display_url"]))
+        else:
+            if media_obj.get("video_url"):
+                set_video(str(media_obj["video_url"]))
+                is_single_video = True
+            if media_obj.get("display_url"):
+                disp = _unescape_ig_url(str(media_obj["display_url"]))
+                try:
+                    validate_cdn_image_url(disp)
+                    thumbnail = disp
+                except ValueError:
+                    pass
+                if not is_single_video:
+                    add_image(disp)
 
-    # 3. Extract username & caption from embed markup
-    user_m = re.search(r'class="UsernameText"[^>]*>([^<]+)<', body)
-    if user_m:
-        author = html.unescape(user_m.group(1)).strip()
+    # 2. Fallback regex scan for unescaped or single-escaped JSON fields
+    if not video_url:
+        for raw_vid in re.findall(r'\\?"video_url\\?"\s*:\s*\\?"([^"\\]+(?:\\.[^"\\]*)*)\\?"', body):
+            set_video(raw_vid.replace('\\"', '"'))
+            if video_url:
+                break
 
-    cap_m = re.search(r'class="Caption"[^>]*>(.*?)<div class="CaptionComments"', body, re.DOTALL)
-    if cap_m:
-        raw_cap = re.sub(r"<[^>]+>", " ", cap_m.group(1))
-        raw_cap = re.sub(r"\s+", " ", html.unescape(raw_cap)).strip()
-        if author and raw_cap.startswith(author):
-            raw_cap = raw_cap[len(author):].strip()
-        title = raw_cap
+    if not images and not is_single_video:
+        for raw_disp in re.findall(r'\\?"display_url\\?"\s*:\s*\\?"([^"\\]+(?:\\.[^"\\]*)*)\\?"', body):
+            add_image(raw_disp.replace('\\"', '"'))
+
+    # 3. Extract main EmbeddedMediaImage src from the public embed HTML
+    if not images and not is_single_video:
+        for img_tag in re.findall(r"<img\b[^>]*EmbeddedMediaImage[^>]*>", body, re.IGNORECASE):
+            src_m = re.search(r"""src=["']([^"']+)["']""", img_tag)
+            if src_m:
+                add_image(src_m.group(1))
+
+    if not thumbnail and images:
+        thumbnail = images[0].url
+    elif not thumbnail:
+        for img_tag in re.findall(r"<img\b[^>]*EmbeddedMediaImage[^>]*>", body, re.IGNORECASE):
+            src_m = re.search(r"""src=["']([^"']+)["']""", img_tag)
+            if src_m:
+                cand_t = _unescape_ig_url(src_m.group(1))
+                try:
+                    validate_cdn_image_url(cand_t)
+                    thumbnail = cand_t
+                    break
+                except ValueError:
+                    pass
+
+    # 4. Extract username & caption from embed markup if still missing
+    if not author:
+        user_m = re.search(r'class="UsernameText"[^>]*>([^<]+)<', body)
+        if user_m:
+            author = html.unescape(user_m.group(1)).strip()
+
+    if not title:
+        cap_m = re.search(r'class="Caption"[^>]*>(.*?)<div class="CaptionComments"', body, re.DOTALL)
+        if cap_m:
+            raw_cap = re.sub(r"<[^>]+>", " ", cap_m.group(1))
+            raw_cap = re.sub(r"\s+", " ", html.unescape(raw_cap)).strip()
+            if author and raw_cap.startswith(author):
+                raw_cap = raw_cap[len(author):].strip()
+            title = raw_cap
 
     return {
         "images": images,
         "video_url": video_url,
         "title": title,
         "author": author,
-        "thumbnail": images[0].url if images else "",
+        "thumbnail": thumbnail,
     }
 
 
@@ -596,6 +692,12 @@ def _format_user_error(platform: str, raw_error: str | None) -> str:
 
 def analyze_url(url: str, platform: str) -> MediaAnalysis:
     """Analyze a public social media URL and return preview metadata, video formats, and/or images."""
+    if platform == "instagram" and "/stories/" in url.lower():
+        raise ValueError(
+            "Instagram Stories yêu cầu đăng nhập nên không thể tải công khai. "
+            "Vui lòng dán link bài viết (Post) hoặc Reels công khai."
+        )
+
     resolved_url = _resolve_share_url(url, platform)
 
     ydl_opts: dict[str, Any] = {
