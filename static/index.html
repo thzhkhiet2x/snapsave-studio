@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SnapSave Studio — Tải Ảnh & Video Không Watermark</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="bg-glow bg-glow-1" aria-hidden="true"></div>
+  <div class="bg-glow bg-glow-2" aria-hidden="true"></div>
+
+  <div class="page">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+            <polyline points="7 10 12 15 17 10" />
+            <line x1="12" y1="15" x2="12" y2="3" />
+          </svg>
+        </div>
+        <div>
+          <span class="brand-name">SnapSave Studio</span>
+          <span class="brand-tag">Local &amp; Self-Hosted</span>
+        </div>
+      </div>
+
+      <div id="server-status" class="status-pill" title="Trạng thái máy chủ xử lý media">
+        <span class="status-dot"></span>
+        <span class="status-text">Đang kiểm tra...</span>
+      </div>
+    </header>
+
+    <main class="container">
+      <section class="hero">
+        <h1>Tải ảnh &amp; video mạng xã hội <span class="gradient-text">không dính watermark</span></h1>
+        <p class="subtitle">
+          Dán đường dẫn công khai từ TikTok, Instagram hoặc Facebook để xem trước và tải về bản gốc chất lượng cao (MP4, MP3, ảnh gốc &amp; album ZIP).
+        </p>
+
+        <div class="platform-pills" id="platform-pills" aria-label="Nền tảng hỗ trợ">
+          <span class="pill" data-platform="tiktok">TikTok</span>
+          <span class="pill" data-platform="instagram">Instagram</span>
+          <span class="pill" data-platform="facebook">Facebook</span>
+          <span class="pill" data-platform="threads">Threads</span>
+          <span class="pill" data-platform="youtube">YouTube</span>
+          <span class="pill" data-platform="x">X / Twitter</span>
+        </div>
+
+        <form id="analyze-form" class="search-card" novalidate>
+          <div class="input-wrap">
+            <span id="detected-badge" class="detected-badge hidden"></span>
+            <input
+              id="url-input"
+              type="url"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Dán link TikTok, Instagram, Facebook vào đây..."
+              aria-label="Đường dẫn bài viết mạng xã hội"
+              required
+            />
+            <button type="button" id="paste-btn" class="icon-btn" title="Dán từ bộ nhớ tạm">
+              Dán link
+            </button>
+            <button type="button" id="clear-btn" class="icon-btn hidden" title="Xóa đường dẫn" aria-label="Xóa">
+              ✕
+            </button>
+          </div>
+          <button type="submit" id="analyze-btn" class="primary-btn">
+            <span class="btn-label">Lấy link tải</span>
+            <span class="spinner hidden" aria-hidden="true"></span>
+          </button>
+        </form>
+
+        <div id="ffmpeg-hint" class="info-banner hidden">
+          <strong>Gợi ý:</strong> Máy hiện chưa cài <code>FFmpeg</code> — vẫn tải tốt video MP4 gốc không watermark &amp; âm thanh M4A. Cài thêm <code>FFmpeg</code> (xem hướng dẫn trong README) để mở khóa ghép video Full HD tách tiếng và chuyển đổi sang MP3.
+        </div>
+
+        <div id="error-box" class="error-box hidden" role="alert"></div>
+      </section>
+
+      <section id="result-section" class="result-section hidden" aria-live="polite">
+        <div class="result-card">
+          <div class="media-preview">
+            <div class="thumb-wrap">
+              <img id="result-thumb" alt="Ảnh xem trước" />
+              <span id="result-duration" class="duration-badge hidden"></span>
+            </div>
+            <div class="media-meta">
+              <div class="meta-top">
+                <span id="result-platform" class="platform-badge"></span>
+                <span id="result-author" class="author-name"></span>
+              </div>
+              <h2 id="result-title" class="media-title"></h2>
+              <a id="result-source-link" class="source-link" target="_blank" rel="noopener noreferrer">
+                Mở bài viết gốc ↗
+              </a>
+            </div>
+          </div>
+
+          <div id="formats-block" class="download-block hidden">
+            <div class="block-header">
+              <h3>Video &amp; Âm thanh</h3>
+              <span class="block-hint">Ưu tiên bản gốc không watermark</span>
+            </div>
+            <div id="formats-list" class="formats-list"></div>
+          </div>
+
+          <div id="images-block" class="download-block hidden">
+            <div class="block-header">
+              <h3>Hình ảnh <span id="images-count" class="count-chip"></span></h3>
+              <button type="button" id="download-zip-btn" class="secondary-btn hidden">
+                <span class="btn-label">Tải tất cả (.ZIP)</span>
+                <span class="spinner hidden" aria-hidden="true"></span>
+              </button>
+            </div>
+            <div id="images-grid" class="images-grid"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="history-section" class="history-section hidden">
+        <div class="section-header">
+          <h3>Đã phân tích gần đây</h3>
+          <button type="button" id="clear-history-btn" class="text-btn">Xóa lịch sử</button>
+        </div>
+        <div id="history-list" class="history-list"></div>
+      </section>
+
+      <section class="features-grid" aria-label="Tính năng nổi bật">
+        <article class="feature-card">
+          <div class="feature-icon">✦</div>
+          <h4>Video gốc sạch watermark</h4>
+          <p>Tự động ưu tiên luồng video gốc MP4 (H.264/HD) từ TikTok, Reels và Facebook Watch, sẵn sàng đưa thẳng vào CapCut hoặc thiết bị di động.</p>
+        </article>
+        <article class="feature-card">
+          <div class="feature-icon">♫</div>
+          <h4>Tách âm thanh nhanh</h4>
+          <p>Hỗ trợ tải riêng tệp âm thanh MP3/M4A từ video công khai để sao lưu nhạc nền hoặc giọng nói.</p>
+        </article>
+        <article class="feature-card">
+          <div class="feature-icon">▣</div>
+          <h4>Hỗ trợ ảnh &amp; album</h4>
+          <p>Tự động nhận diện bài đăng ảnh hoặc slideshow nhiều ảnh và hỗ trợ tải lẻ từng tấm hoặc nén toàn bộ thành tệp ZIP.</p>
+        </article>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <p>
+        Chỉ hỗ trợ nội dung <strong>công khai (Public)</strong>. Vui lòng tôn trọng bản quyền tác giả và điều khoản sử dụng của các nền tảng — khuyến nghị dùng cho mục đích sao lưu cá nhân hoặc tái sử dụng nội dung do chính bạn tạo ra.
+      </p>
+    </footer>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
