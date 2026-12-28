@@ -50,6 +50,10 @@ META_TAG_REV_RE = re.compile(
     r'<meta\s+[^>]*?content=["\']([^"\']+)["\'][^>]*?(?:property|name)=["\']([^"\']+)["\']',
     re.IGNORECASE,
 )
+SCRIPT_JSON_RE = re.compile(
+    r'<script\b[^>]*type=["\']application/json["\'][^>]*>(.*?)</script>',
+    re.IGNORECASE | re.DOTALL,
+)
 IG_SHORTCODE_RE = re.compile(
     r"instagram\.com/(?:[^/]+/)?(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)",
     re.IGNORECASE,
@@ -483,7 +487,7 @@ def _parse_ig_additional_data_json(body: str) -> dict[str, Any]:
 
 
 def _best_image_from_ig_node(node: dict[str, Any]) -> str:
-    """Pick highest-resolution photo URL from an Instagram media/slide dict."""
+    """Pick highest-resolution photo URL from an Instagram/Threads media dict."""
     resources = node.get("display_resources")
     if isinstance(resources, list) and resources:
         last = resources[-1]
@@ -494,21 +498,189 @@ def _best_image_from_ig_node(node: dict[str, Any]) -> str:
     img_v2 = node.get("image_versions2")
     if isinstance(img_v2, dict):
         cands = img_v2.get("candidates")
-        if isinstance(cands, list) and cands and isinstance(cands[0], dict) and cands[0].get("url"):
-            return str(cands[0]["url"])
+        if isinstance(cands, list) and cands:
+            valid_cands = [c for c in cands if isinstance(c, dict) and c.get("url")]
+            if valid_cands:
+                best = max(
+                    valid_cands,
+                    key=lambda c: int(c.get("width") or 0) * int(c.get("height") or 0),
+                )
+                return str(best["url"])
     if node.get("thumbnail_src"):
         return str(node["thumbnail_src"])
     return ""
 
 
 def _best_video_from_ig_node(node: dict[str, Any]) -> str:
-    """Pick video URL from an Instagram media/slide dict."""
+    """Pick highest-resolution video URL from an Instagram/Threads media dict."""
     if node.get("video_url"):
         return str(node["video_url"])
     v_vers = node.get("video_versions")
-    if isinstance(v_vers, list) and v_vers and isinstance(v_vers[0], dict) and v_vers[0].get("url"):
-        return str(v_vers[0]["url"])
+    if isinstance(v_vers, list) and v_vers:
+        valid_v = [v for v in v_vers if isinstance(v, dict) and v.get("url")]
+        if valid_v:
+            best = max(
+                valid_v,
+                key=lambda v: int(v.get("width") or 0) * int(v.get("height") or 0),
+            )
+            return str(best["url"])
     return ""
+
+
+def _extract_meta_sjs_media(body: str, target_code: str = "") -> dict[str, Any]:
+    """Parse Meta Polaris <script type='application/json' data-sjs> blocks (Instagram & Threads)."""
+    scripts = SCRIPT_JSON_RE.findall(body)
+    matched_nodes: list[dict[str, Any]] = []
+    fallback_nodes: list[dict[str, Any]] = []
+
+    def walk(obj: Any, depth: int = 0) -> None:
+        if depth > 22:
+            return
+        if isinstance(obj, dict):
+            code_val = str(obj.get("code") or obj.get("shortcode") or "")
+            has_media_keys = any(
+                k in obj
+                for k in (
+                    "carousel_media",
+                    "edge_sidecar_to_children",
+                    "video_versions",
+                    "video_url",
+                    "image_versions2",
+                    "display_url",
+                )
+            )
+            if has_media_keys:
+                if target_code and code_val == target_code:
+                    matched_nodes.append(obj)
+                    return
+                if not target_code or len(fallback_nodes) < 10:
+                    fallback_nodes.append(obj)
+            for v in obj.values():
+                if isinstance(v, (dict, list)):
+                    walk(v, depth + 1)
+        elif isinstance(obj, list):
+            for item in obj:
+                if isinstance(item, (dict, list)):
+                    walk(item, depth + 1)
+
+    parsed_count = 0
+    for raw_script in scripts:
+        if not any(
+            kw in raw_script
+            for kw in ("image_versions2", "video_versions", "carousel_media", "display_url", "video_url")
+        ):
+            continue
+        try:
+            data = json.loads(raw_script)
+        except json.JSONDecodeError:
+            continue
+        parsed_count += 1
+        walk(data)
+
+    nodes_to_use = matched_nodes if matched_nodes else fallback_nodes[:3]
+    images: list[ImageItem] = []
+    seen_images: set[str] = set()
+    video_url = ""
+    thumbnail = ""
+    title = ""
+    author = ""
+    is_single_video = False
+
+    def add_image(raw_url: str) -> None:
+        if not raw_url:
+            return
+        cleaned = _unescape_meta_url(raw_url)
+        if not cleaned or cleaned in seen_images or _is_meta_avatar_or_icon(cleaned.lower()):
+            return
+        try:
+            validate_cdn_image_url(cleaned)
+        except ValueError:
+            return
+        seen_images.add(cleaned)
+        images.append(ImageItem(url=cleaned, ext="jpg"))
+
+    def set_video(raw_url: str) -> None:
+        nonlocal video_url
+        if video_url or not raw_url:
+            return
+        cand = _unescape_meta_url(raw_url)
+        try:
+            validate_cdn_image_url(cand)
+            video_url = cand
+        except ValueError:
+            pass
+
+    for node in nodes_to_use:
+        user = node.get("user") or node.get("owner")
+        if not author and isinstance(user, dict) and user.get("username"):
+            author = str(user["username"])
+
+        if not title:
+            cap = node.get("caption")
+            if isinstance(cap, dict) and cap.get("text"):
+                title = str(cap["text"]).strip()
+            elif isinstance(cap, str) and cap.strip():
+                title = cap.strip()
+            elif isinstance(node.get("edge_media_to_caption"), dict):
+                edges = node["edge_media_to_caption"].get("edges") or []
+                if edges and isinstance(edges[0], dict):
+                    title = str(edges[0].get("node", {}).get("text") or "").strip()
+
+        carousel = node.get("carousel_media")
+        sidecar = node.get("edge_sidecar_to_children")
+        sidecar_edges = sidecar.get("edges") if isinstance(sidecar, dict) else None
+
+        if isinstance(carousel, list) and carousel:
+            for slide in carousel:
+                if not isinstance(slide, dict):
+                    continue
+                set_video(_best_video_from_ig_node(slide))
+                add_image(_best_image_from_ig_node(slide))
+        elif isinstance(sidecar_edges, list) and sidecar_edges:
+            for edge in sidecar_edges:
+                slide = edge.get("node") if isinstance(edge, dict) else None
+                if not isinstance(slide, dict):
+                    continue
+                set_video(_best_video_from_ig_node(slide))
+                add_image(_best_image_from_ig_node(slide))
+        else:
+            vid = _best_video_from_ig_node(node)
+            if vid:
+                set_video(vid)
+                is_single_video = True
+            img = _best_image_from_ig_node(node)
+            if img:
+                cleaned_t = _unescape_meta_url(img)
+                try:
+                    validate_cdn_image_url(cleaned_t)
+                    thumbnail = thumbnail or cleaned_t
+                except ValueError:
+                    pass
+                if not is_single_video:
+                    add_image(cleaned_t)
+
+    if not thumbnail and images:
+        thumbnail = images[0].url
+
+    has_login_hint = any(k in body.lower() for k in ("loginform", '"is_logged_in":false', "accounts/login"))
+    logger.info(
+        "Meta SJS parse code=%s scripts=%d parsed=%d matched=%d vids=%d imgs=%d login_hint=%s",
+        target_code,
+        len(scripts),
+        parsed_count,
+        len(matched_nodes),
+        1 if video_url else 0,
+        len(images),
+        has_login_hint,
+    )
+
+    return {
+        "images": images,
+        "video_url": video_url,
+        "title": title,
+        "author": author,
+        "thumbnail": thumbnail,
+    }
 
 
 def _parse_instagram_embed_html(body: str) -> dict[str, Any]:
@@ -672,7 +844,7 @@ def _parse_instagram_embed_html(body: str) -> dict[str, Any]:
 
 
 def _extract_instagram_public_embed(url: str) -> dict[str, Any]:
-    """Read Instagram's official public embed endpoints (/p/<shortcode>/embed/captioned/ and /embed/)."""
+    """Read Instagram's official public embed & post pages for public media."""
     match = IG_SHORTCODE_RE.search(url)
     if not match:
         return {}
@@ -681,6 +853,7 @@ def _extract_instagram_public_embed(url: str) -> dict[str, Any]:
     candidates = (
         f"https://www.instagram.com/p/{shortcode}/embed/captioned/",
         f"https://www.instagram.com/p/{shortcode}/embed/",
+        f"https://www.instagram.com/p/{shortcode}/",
     )
 
     for embed_url in candidates:
@@ -702,6 +875,12 @@ def _extract_instagram_public_embed(url: str) -> dict[str, Any]:
             logger.warning("IG embed error %s: %s", embed_url, exc)
             continue
 
+        # Try Meta Polaris SJS JSON parser first (modern Instagram HTML)
+        sjs_parsed = _extract_meta_sjs_media(resp.text, target_code=shortcode)
+        if sjs_parsed.get("images") or sjs_parsed.get("video_url"):
+            return sjs_parsed
+
+        # Fallback to classic Instagram embed parser
         parsed = _parse_instagram_embed_html(resp.text)
         if parsed.get("images") or parsed.get("video_url"):
             return parsed
@@ -710,7 +889,7 @@ def _extract_instagram_public_embed(url: str) -> dict[str, Any]:
 
 
 def _extract_threads_public_embed(url: str) -> dict[str, Any]:
-    """Read Threads' official public /embed page for public photos & videos."""
+    """Read Threads' official public /embed and post pages for public photos & videos."""
     match = THREADS_POST_RE.search(url)
     if not match:
         return {}
@@ -720,6 +899,7 @@ def _extract_threads_public_embed(url: str) -> dict[str, Any]:
     base_path = f"/{user_seg}/post/{post_id}" if user_seg else f"/t/{post_id}"
     embed_urls = (
         f"https://www.threads.com{base_path}/embed",
+        f"https://www.threads.com{base_path}",
         f"https://www.threads.net{base_path}/embed",
     )
 
@@ -741,6 +921,11 @@ def _extract_threads_public_embed(url: str) -> dict[str, Any]:
         except httpx.HTTPError as exc:
             logger.warning("Threads embed error %s: %s", embed_url, exc)
             continue
+
+        # Try Meta Polaris SJS JSON parser first (modern Threads HTML)
+        sjs_parsed = _extract_meta_sjs_media(resp.text, target_code=post_id)
+        if sjs_parsed.get("images") or sjs_parsed.get("video_url"):
+            return sjs_parsed
 
         body = resp.text
         images: list[ImageItem] = []
