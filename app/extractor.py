@@ -6,11 +6,15 @@ import html
 import json
 import logging
 import mimetypes
+import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import zipfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -25,11 +29,61 @@ from .security import (
     validate_cdn_image_url,
     validate_format_id,
     validate_media_url,
+    validate_public_http_url,
 )
 
 logger = logging.getLogger("snapsave")
 
 HAS_FFMPEG: bool = bool(shutil.which("ffmpeg"))
+
+DEFAULT_RAPIDAPI_HOST = "social-download-all-in-one.p.rapidapi.com"
+DEFAULT_RAPIDAPI_ENDPOINT = "https://social-download-all-in-one.p.rapidapi.com/v1/social/autolink"
+TOKEN_TTL_SECONDS = 900  # 15 minutes
+MAX_CACHED_TOKENS = 400
+
+
+def has_rapidapi_config() -> bool:
+    """Return True if RAPIDAPI_KEY is configured in environment variables."""
+    return bool(os.environ.get("RAPIDAPI_KEY", "").strip())
+
+
+class _DirectMediaCache:
+    """Short-lived in-memory cache mapping opaque tokens to validated RapidAPI media URLs."""
+
+    def __init__(self) -> None:
+        self._store: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._lock = threading.Lock()
+
+    def put(self, entry: dict[str, Any]) -> str:
+        now = time.monotonic()
+        token = f"rapi_{secrets.token_urlsafe(12)}"
+        with self._lock:
+            self._prune(now)
+            self._store[token] = (now + TOKEN_TTL_SECONDS, entry)
+        return token
+
+    def get(self, token: str) -> dict[str, Any] | None:
+        now = time.monotonic()
+        with self._lock:
+            item = self._store.get(token)
+            if not item:
+                return None
+            expires_at, entry = item
+            if expires_at < now:
+                self._store.pop(token, None)
+                return None
+            return entry
+
+    def _prune(self, now: float) -> None:
+        expired = [k for k, (exp, _) in self._store.items() if exp < now]
+        for k in expired:
+            self._store.pop(k, None)
+        while len(self._store) >= MAX_CACHED_TOKENS:
+            oldest = next(iter(self._store))
+            self._store.pop(oldest, None)
+
+
+_DIRECT_MEDIA_CACHE = _DirectMediaCache()
 
 BROWSER_USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -1059,6 +1113,194 @@ def _should_probe_images(url: str, platform: str, has_video: bool) -> bool:
     return False
 
 
+def _parse_duration_seconds(raw: Any) -> int | None:
+    """Parse duration from int/float seconds or 'MM:SS' / 'HH:MM:SS' strings."""
+    if isinstance(raw, (int, float)) and raw > 0:
+        return int(round(raw))
+    if isinstance(raw, str) and raw.strip():
+        parts = raw.strip().split(":")
+        try:
+            nums = [int(float(p)) for p in parts]
+            if len(nums) == 2:
+                total = nums[0] * 60 + nums[1]
+                return total if total > 0 else None
+            if len(nums) == 3:
+                total = nums[0] * 3600 + nums[1] * 60 + nums[2]
+                return total if total > 0 else None
+            if len(nums) == 1 and nums[0] > 0:
+                return nums[0]
+        except ValueError:
+            return None
+    return None
+
+
+def _extract_with_rapidapi(url: str, platform: str) -> MediaAnalysis | None:
+    """Fallback extraction via RapidAPI (Social Download All In One) when RAPIDAPI_KEY is set."""
+    api_key = os.environ.get("RAPIDAPI_KEY", "").strip()
+    if not api_key:
+        return None
+
+    api_host = os.environ.get("RAPIDAPI_HOST", DEFAULT_RAPIDAPI_HOST).strip() or DEFAULT_RAPIDAPI_HOST
+    api_endpoint = (
+        os.environ.get("RAPIDAPI_ENDPOINT", DEFAULT_RAPIDAPI_ENDPOINT).strip()
+        or DEFAULT_RAPIDAPI_ENDPOINT
+    )
+
+    try:
+        resp = httpx.post(
+            api_endpoint,
+            json={"url": url},
+            headers={
+                "Content-Type": "application/json",
+                "x-rapidapi-key": api_key,
+                "x-rapidapi-host": api_host,
+            },
+            timeout=25.0,
+        )
+        logger.info("RapidAPI %s status=%s", platform, resp.status_code)
+        if resp.status_code != 200:
+            logger.warning("RapidAPI non-200 (%s): %s", resp.status_code, resp.text[:300])
+            return None
+        data = resp.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("RapidAPI error: %s", exc)
+        return None
+
+    if not isinstance(data, dict) or data.get("error") is True or data.get("ok") is False:
+        logger.warning("RapidAPI returned error payload: %s", str(data)[:300])
+        return None
+
+    raw_author = data.get("author")
+    if isinstance(raw_author, dict):
+        author = str(raw_author.get("username") or raw_author.get("name") or "").strip()
+    else:
+        author = str(raw_author or "").strip()
+
+    title = str(data.get("title") or "").strip() or f"{platform.capitalize()} Media"
+    if len(title) > 140:
+        title = title[:137].rstrip() + "..."
+
+    thumbnail = str(data.get("thumbnail") or "").strip()
+    if thumbnail:
+        try:
+            validate_public_http_url(thumbnail)
+            # If thumbnail is not on allowlisted CDN, register via token so proxy can serve it safely
+            try:
+                validate_cdn_image_url(thumbnail)
+            except ValueError:
+                thumb_tok = _DIRECT_MEDIA_CACHE.put({"url": thumbnail, "ext": "jpg", "title": title, "media_type": "image"})
+                thumbnail = f"token:{thumb_tok}"
+        except ValueError:
+            thumbnail = ""
+
+    duration = _parse_duration_seconds(data.get("duration"))
+
+    # Normalize media list from 'medias', 'items', or single root 'download_url'
+    raw_medias = data.get("medias") or data.get("items") or []
+    if not isinstance(raw_medias, list) or not raw_medias:
+        root_dl = data.get("download_url") or data.get("video_url")
+        if isinstance(root_dl, str) and root_dl.startswith(("http://", "https://")):
+            raw_medias = [
+                {
+                    "url": root_dl,
+                    "type": data.get("type") or "video",
+                    "extension": "jpg" if data.get("type") == "image" else "mp4",
+                    "quality": "HD",
+                }
+            ]
+
+    formats: list[FormatOption] = []
+    images: list[ImageItem] = []
+    seen_media_urls: set[str] = set()
+
+    for idx, item in enumerate(raw_medias):
+        if not isinstance(item, dict):
+            continue
+        m_url = str(item.get("url") or item.get("download_url") or "").strip()
+        if not m_url or m_url in seen_media_urls:
+            continue
+        try:
+            validate_public_http_url(m_url)
+        except ValueError:
+            continue
+
+        m_type = str(item.get("type") or "").lower()
+        ext = str(item.get("extension") or item.get("ext") or "").lower().lstrip(".")
+        quality = str(item.get("quality") or "").strip()
+
+        if not m_type:
+            if ext in ("jpg", "jpeg", "png", "webp", "heic"):
+                m_type = "image"
+            elif ext in ("mp3", "m4a", "aac", "ogg", "wav"):
+                m_type = "audio"
+            else:
+                m_type = "video"
+
+        if "watermark" in quality.lower() and "no" not in quality.lower() and "without" not in quality.lower():
+            continue
+
+        seen_media_urls.add(m_url)
+
+        if m_type == "image":
+            img_ext = ext or "jpg"
+            try:
+                validate_cdn_image_url(m_url)
+                img_ref = m_url
+            except ValueError:
+                tok = _DIRECT_MEDIA_CACHE.put({"url": m_url, "ext": img_ext, "title": title, "media_type": "image"})
+                img_ref = f"token:{tok}"
+            images.append(ImageItem(url=img_ref, ext=img_ext))
+            if not thumbnail:
+                thumbnail = img_ref
+        elif m_type == "audio":
+            aud_ext = ext or "mp3"
+            tok = _DIRECT_MEDIA_CACHE.put({"url": m_url, "ext": aud_ext, "title": title, "media_type": "audio"})
+            label = f"{aud_ext.upper()} Âm thanh"
+            if quality:
+                label += f" ({quality})"
+            formats.append(
+                FormatOption(
+                    format_id=tok,
+                    label=label,
+                    ext=aud_ext,
+                    media_type="audio",
+                    has_audio=True,
+                    codec=aud_ext.upper(),
+                    no_watermark=True,
+                )
+            )
+        else:
+            vid_ext = ext or "mp4"
+            tok = _DIRECT_MEDIA_CACHE.put({"url": m_url, "ext": vid_ext, "title": title, "media_type": "video"})
+            q_label = quality.upper() if quality else (f"Video #{idx + 1}" if len(raw_medias) > 1 else "HD")
+            formats.append(
+                FormatOption(
+                    format_id=tok,
+                    label=f"MP4 {q_label} (Không watermark)",
+                    ext=vid_ext,
+                    media_type="video",
+                    has_audio=True,
+                    codec="H.264",
+                    no_watermark=True,
+                )
+            )
+
+    if not formats and not images:
+        return None
+
+    return MediaAnalysis(
+        platform=platform,
+        url=url,
+        title=title,
+        author=author,
+        thumbnail=thumbnail,
+        duration=duration,
+        has_ffmpeg=HAS_FFMPEG,
+        formats=formats[:10],
+        images=images[:40],
+    )
+
+
 def _format_user_error(platform: str, raw_error: str | None) -> str:
     """Convert raw extractor error into a clear Vietnamese message."""
     err_lower = (raw_error or "").lower()
@@ -1213,6 +1455,11 @@ def analyze_url(url: str, platform: str) -> MediaAnalysis:
                     title = og_title
 
     if not formats and not images:
+        # Try RapidAPI fallback if configured (only consumes quota when free extractors fail)
+        rapid_result = _extract_with_rapidapi(resolved_url, platform)
+        if rapid_result:
+            return rapid_result
+
         logger.warning("Analyze failed platform=%s url=%s ydl_error=%s", platform, resolved_url, ydl_error)
         raise ValueError(_format_user_error(platform, ydl_error))
 
@@ -1267,6 +1514,37 @@ def _download_public_embed_video(url: str, platform: str, tmpdir: Path) -> tuple
     return out_path, clean_name, "video/mp4"
 
 
+def _download_cached_direct_media(token: str, tmpdir: Path) -> tuple[Path, str, str]:
+    """Download a server-cached RapidAPI media URL by opaque token."""
+    entry = _DIRECT_MEDIA_CACHE.get(token)
+    if not entry:
+        raise ValueError("Phiên tải đã hết hạn (sau 15 phút). Vui lòng bấm 'Lấy link tải' lại.")
+
+    media_url = str(entry["url"])
+    ext = str(entry.get("ext") or "mp4").lstrip(".")
+    title = str(entry.get("title") or "media")
+    validate_public_http_url(media_url)
+
+    out_path = tmpdir / f"direct_media.{ext}"
+    total = 0
+
+    with httpx.Client(follow_redirects=True, timeout=45.0) as client:
+        with client.stream("GET", media_url, headers={"User-Agent": BROWSER_USER_AGENT}) as resp:
+            if resp.status_code != 200:
+                raise ValueError(f"Không thể tải tệp từ máy chủ nguồn (mã lỗi {resp.status_code}).")
+            validate_public_http_url(str(resp.url))
+            with out_path.open("wb") as fh:
+                for chunk in resp.iter_bytes(chunk_size=65536):
+                    total += len(chunk)
+                    if total > MAX_DIRECT_VIDEO_BYTES:
+                        raise ValueError("Dung lượng tệp vượt quá giới hạn 200MB.")
+                    fh.write(chunk)
+
+    clean_name = f"{sanitize_filename(title)}.{ext}"
+    mime_type = mimetypes.guess_type(clean_name)[0] or "application/octet-stream"
+    return out_path, clean_name, mime_type
+
+
 def download_video_or_audio(
     url: str,
     format_id: str | None = None,
@@ -1280,6 +1558,10 @@ def download_video_or_audio(
     tmpdir = Path(tempfile.mkdtemp(prefix="smd_"))
 
     try:
+        if safe_fid and safe_fid.startswith("rapi_"):
+            file_path, clean_name, mime_type = _download_cached_direct_media(safe_fid, tmpdir)
+            return file_path, clean_name, mime_type, tmpdir
+
         _, platform = validate_media_url(url)
         if safe_fid == "embed_video":
             file_path, clean_name, mime_type = _download_public_embed_video(url, platform, tmpdir)
@@ -1356,8 +1638,18 @@ def download_video_or_audio(
 
 
 async def fetch_cdn_image(image_url: str) -> tuple[bytes, str, str]:
-    """Safely fetch a validated social media CDN image."""
-    clean_url = validate_cdn_image_url(image_url)
+    """Safely fetch a validated social media CDN image or cached RapidAPI image token."""
+    use_strict_cdn = True
+    if image_url.startswith("token:"):
+        tok = image_url[len("token:"):]
+        entry = _DIRECT_MEDIA_CACHE.get(tok)
+        if not entry:
+            raise ValueError("Liên kết ảnh tạm đã hết hạn. Vui lòng phân tích lại link.")
+        clean_url = validate_public_http_url(str(entry["url"]))
+        use_strict_cdn = False
+    else:
+        clean_url = validate_cdn_image_url(image_url)
+
     headers = {
         "User-Agent": BROWSER_USER_AGENT,
         "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
@@ -1369,7 +1661,10 @@ async def fetch_cdn_image(image_url: str) -> tuple[bytes, str, str]:
                 raise ValueError(f"Không thể tải ảnh (mã lỗi {resp.status_code}).")
 
             final_url = str(resp.url)
-            validate_cdn_image_url(final_url)
+            if use_strict_cdn:
+                validate_cdn_image_url(final_url)
+            else:
+                validate_public_http_url(final_url)
 
             content_type = resp.headers.get("content-type", "image/jpeg").split(";")[0].strip()
             if not content_type.startswith("image/"):

@@ -23,6 +23,7 @@ from .extractor import (
     build_images_zip,
     download_video_or_audio,
     fetch_cdn_image,
+    has_rapidapi_config,
 )
 from .security import (
     RateLimiter,
@@ -80,6 +81,7 @@ async def health_check() -> dict[str, object]:
     return {
         "status": "ok",
         "has_ffmpeg": HAS_FFMPEG,
+        "has_rapidapi": has_rapidapi_config(),
     }
 
 

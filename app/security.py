@@ -164,6 +164,26 @@ def validate_cdn_image_url(raw_url: str) -> str:
     return url
 
 
+def validate_public_http_url(raw_url: str) -> str:
+    """Validate an external HTTPS/HTTP URL returned by a trusted API (blocks private/internal hosts)."""
+    if not raw_url or not isinstance(raw_url, str):
+        raise ValueError("Đường dẫn tải về không hợp lệ.")
+
+    url = raw_url.strip()
+    if len(url) > 4096:
+        raise ValueError("Đường dẫn tải về quá dài.")
+
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Đường dẫn tải về không hợp lệ.")
+
+    if parsed.username or parsed.password or parsed.port not in (None, 80, 443):
+        raise ValueError("Đường dẫn tải về không được phép.")
+
+    _ensure_public_host(parsed.hostname)
+    return url
+
+
 def validate_format_id(format_id: str | None) -> str | None:
     """Ensure format_id contains only safe characters."""
     if not format_id:
