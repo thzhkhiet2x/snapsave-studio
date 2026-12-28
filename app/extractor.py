@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import json
+import logging
 import mimetypes
 import re
 import shutil
@@ -25,6 +26,8 @@ from .security import (
     validate_format_id,
     validate_media_url,
 )
+
+logger = logging.getLogger("snapsave")
 
 HAS_FFMPEG: bool = bool(shutil.which("ffmpeg"))
 
@@ -49,6 +52,10 @@ META_TAG_REV_RE = re.compile(
 )
 IG_SHORTCODE_RE = re.compile(
     r"instagram\.com/(?:[^/]+/)?(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)",
+    re.IGNORECASE,
+)
+THREADS_POST_RE = re.compile(
+    r"threads\.(?:net|com)/(?:(@[^/]+)/)?(?:post|t)/([A-Za-z0-9_-]+)",
     re.IGNORECASE,
 )
 
@@ -203,13 +210,21 @@ def _resolve_share_url(url: str, platform: str) -> str:
         except (httpx.HTTPError, ValueError):
             pass
 
-    # Clean canonical Instagram post/reel URL (removes noisy mobile ?igsh=... params)
     if platform == "instagram":
         match = IG_SHORTCODE_RE.search(resolved)
         if match:
             shortcode = match.group(1)
             kind = "reel" if "/reel" in resolved.lower() else "p"
             return f"https://www.instagram.com/{kind}/{shortcode}/"
+
+    if platform == "threads":
+        match = THREADS_POST_RE.search(resolved)
+        if match:
+            user_seg = match.group(1)
+            post_id = match.group(2)
+            if user_seg:
+                return f"https://www.threads.com/{user_seg}/post/{post_id}"
+            return f"https://www.threads.com/t/{post_id}"
 
     return resolved
 
@@ -222,11 +237,9 @@ def _extract_video_formats(info: dict[str, Any]) -> list[FormatOption]:
 
     video_candidates = [f for f in raw_formats if _is_video_format(f)]
 
-    # Prefer non-watermarked streams if any exist
     non_wm = [f for f in video_candidates if not _is_watermarked(f)]
     pool = non_wm if non_wm else video_candidates
 
-    # If FFmpeg is missing, prefer progressive streams (video + audio together)
     if not HAS_FFMPEG:
         progressive = [f for f in pool if _has_audio_track(f)]
         if progressive:
@@ -336,7 +349,7 @@ def _extract_video_formats(info: dict[str, Any]) -> list[FormatOption]:
 
 
 def _extract_images_with_gallery_dl(url: str) -> tuple[list[ImageItem], str, str]:
-    """Use gallery-dl --dump-json to extract public image URLs (Instagram/Facebook/TikTok photos)."""
+    """Use gallery-dl --dump-json to extract public image URLs."""
     try:
         proc = subprocess.run(
             [
@@ -418,10 +431,27 @@ def _extract_images_with_gallery_dl(url: str) -> tuple[list[ImageItem], str, str
     return images, title.strip(), author.strip()
 
 
-def _unescape_ig_url(raw: str) -> str:
-    """Decode JSON-escaped / HTML-escaped CDN URLs from Instagram public embed HTML."""
+def _unescape_meta_url(raw: str) -> str:
+    """Decode JSON-escaped / HTML-escaped CDN URLs from Meta public embed HTML."""
     s = raw.replace("\\/", "/").replace("\\u0026", "&").replace("\\u0025", "%")
     return html.unescape(s).strip()
+
+
+def _is_meta_avatar_or_icon(url_lower: str) -> bool:
+    """Filter out profile avatars, tiny icons, and static UI sprites."""
+    return any(
+        skip in url_lower
+        for skip in (
+            "rsrc.php",
+            "s150x150",
+            "s100x100",
+            "p50x50",
+            "profile_pic",
+            "static.cdninstagram",
+            "fb_icon",
+            "t51.2885-19",  # Instagram profile picture path segment
+        )
+    )
 
 
 def _parse_ig_context_json(body: str) -> dict[str, Any]:
@@ -439,35 +469,50 @@ def _parse_ig_context_json(body: str) -> dict[str, Any]:
     return {}
 
 
-def _extract_instagram_public_embed(url: str) -> dict[str, Any]:
-    """Read Instagram's official public embed page (/p/<shortcode>/embed/captioned/).
-
-    Works strictly on public posts that Instagram allows embedding; private posts return no media.
-    """
-    match = IG_SHORTCODE_RE.search(url)
-    if not match:
+def _parse_ig_additional_data_json(body: str) -> dict[str, Any]:
+    """Parse window.__additionalDataLoaded('extra', {...}) JSON object if present."""
+    m = re.search(r"__additionalDataLoaded\s*\(\s*['\"]extra['\"]\s*,\s*", body)
+    if not m:
         return {}
-
-    shortcode = match.group(1)
-    embed_url = f"https://www.instagram.com/p/{shortcode}/embed/captioned/"
-
+    decoder = json.JSONDecoder()
     try:
-        resp = httpx.get(
-            embed_url,
-            follow_redirects=True,
-            timeout=15.0,
-            headers={
-                "User-Agent": BROWSER_USER_AGENT,
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Accept-Language": "en-US,en;q=0.9",
-            },
-        )
-        if resp.status_code != 200:
-            return {}
-    except httpx.HTTPError:
+        obj, _ = decoder.raw_decode(body, m.end())
+        return obj if isinstance(obj, dict) else {}
+    except (json.JSONDecodeError, ValueError):
         return {}
 
-    body = resp.text
+
+def _best_image_from_ig_node(node: dict[str, Any]) -> str:
+    """Pick highest-resolution photo URL from an Instagram media/slide dict."""
+    resources = node.get("display_resources")
+    if isinstance(resources, list) and resources:
+        last = resources[-1]
+        if isinstance(last, dict) and last.get("src"):
+            return str(last["src"])
+    if node.get("display_url"):
+        return str(node["display_url"])
+    img_v2 = node.get("image_versions2")
+    if isinstance(img_v2, dict):
+        cands = img_v2.get("candidates")
+        if isinstance(cands, list) and cands and isinstance(cands[0], dict) and cands[0].get("url"):
+            return str(cands[0]["url"])
+    if node.get("thumbnail_src"):
+        return str(node["thumbnail_src"])
+    return ""
+
+
+def _best_video_from_ig_node(node: dict[str, Any]) -> str:
+    """Pick video URL from an Instagram media/slide dict."""
+    if node.get("video_url"):
+        return str(node["video_url"])
+    v_vers = node.get("video_versions")
+    if isinstance(v_vers, list) and v_vers and isinstance(v_vers[0], dict) and v_vers[0].get("url"):
+        return str(v_vers[0]["url"])
+    return ""
+
+
+def _parse_instagram_embed_html(body: str) -> dict[str, Any]:
+    """Extract media metadata from Instagram public embed HTML."""
     images: list[ImageItem] = []
     seen_images: set[str] = set()
     video_url = ""
@@ -477,11 +522,10 @@ def _extract_instagram_public_embed(url: str) -> dict[str, Any]:
     is_single_video = False
 
     def add_image(raw_url: str) -> None:
-        cleaned = _unescape_ig_url(raw_url)
+        cleaned = _unescape_meta_url(raw_url)
         if not cleaned or cleaned in seen_images:
             return
-        lower = cleaned.lower()
-        if any(skip in lower for skip in ("rsrc.php", "s150x150", "profile_pic", "static.cdninstagram")):
+        if _is_meta_avatar_or_icon(cleaned.lower()):
             return
         try:
             validate_cdn_image_url(cleaned)
@@ -494,73 +538,101 @@ def _extract_instagram_public_embed(url: str) -> dict[str, Any]:
         nonlocal video_url
         if video_url or not raw_url:
             return
-        cand = _unescape_ig_url(raw_url)
+        cand = _unescape_meta_url(raw_url)
         try:
             validate_cdn_image_url(cand)
             video_url = cand
         except ValueError:
             pass
 
-    # 1. Parse structured contextJSON (double-encoded JSON inside Instagram embed script)
-    ctx_data = _parse_ig_context_json(body)
-    media_obj = (
-        ctx_data.get("context", {}).get("media")
-        or ctx_data.get("gql_data", {}).get("shortcode_media")
-        or {}
-    )
-    if isinstance(media_obj, dict) and media_obj:
-        owner = media_obj.get("owner")
-        if isinstance(owner, dict) and owner.get("username"):
+    # 1. Structured JSON payloads (contextJSON and __additionalDataLoaded)
+    for parsed_blob in (_parse_ig_context_json(body), _parse_ig_additional_data_json(body)):
+        if not parsed_blob:
+            continue
+        media_obj = (
+            parsed_blob.get("context", {}).get("media")
+            or parsed_blob.get("gql_data", {}).get("shortcode_media")
+            or parsed_blob.get("shortcode_media")
+            or {}
+        )
+        if not isinstance(media_obj, dict) or not media_obj:
+            continue
+
+        owner = media_obj.get("owner") or media_obj.get("user")
+        if not author and isinstance(owner, dict) and owner.get("username"):
             author = str(owner["username"])
-        if isinstance(media_obj.get("caption"), str):
-            title = media_obj["caption"].strip()
-        elif isinstance(media_obj.get("edge_media_to_caption"), dict):
-            cap_edges = media_obj["edge_media_to_caption"].get("edges") or []
-            if cap_edges and isinstance(cap_edges[0], dict):
-                title = str(cap_edges[0].get("node", {}).get("text") or "").strip()
+
+        if not title:
+            if isinstance(media_obj.get("caption"), str):
+                title = media_obj["caption"].strip()
+            elif isinstance(media_obj.get("edge_media_to_caption"), dict):
+                cap_edges = media_obj["edge_media_to_caption"].get("edges") or []
+                if cap_edges and isinstance(cap_edges[0], dict):
+                    title = str(cap_edges[0].get("node", {}).get("text") or "").strip()
 
         sidecar = media_obj.get("edge_sidecar_to_children")
         sidecar_edges = sidecar.get("edges") if isinstance(sidecar, dict) else None
+        carousel_items = media_obj.get("carousel_media")
+
         if isinstance(sidecar_edges, list) and sidecar_edges:
             for edge in sidecar_edges:
                 node = edge.get("node") if isinstance(edge, dict) else None
                 if not isinstance(node, dict):
                     continue
-                if node.get("video_url"):
-                    set_video(str(node["video_url"]))
-                if node.get("display_url"):
-                    add_image(str(node["display_url"]))
+                set_video(_best_video_from_ig_node(node))
+                add_image(_best_image_from_ig_node(node))
+        elif isinstance(carousel_items, list) and carousel_items:
+            for node in carousel_items:
+                if not isinstance(node, dict):
+                    continue
+                set_video(_best_video_from_ig_node(node))
+                add_image(_best_image_from_ig_node(node))
         else:
-            if media_obj.get("video_url"):
-                set_video(str(media_obj["video_url"]))
+            vid = _best_video_from_ig_node(media_obj)
+            if vid:
+                set_video(vid)
                 is_single_video = True
-            if media_obj.get("display_url"):
-                disp = _unescape_ig_url(str(media_obj["display_url"]))
+            img = _best_image_from_ig_node(media_obj)
+            if img:
+                disp = _unescape_meta_url(img)
                 try:
                     validate_cdn_image_url(disp)
-                    thumbnail = disp
+                    thumbnail = thumbnail or disp
                 except ValueError:
                     pass
                 if not is_single_video:
                     add_image(disp)
 
-    # 2. Fallback regex scan for unescaped or single-escaped JSON fields
+    # 2. Safe regex fallback for unescaped & escaped JSON fields (never swallows closing quote)
     if not video_url:
-        for raw_vid in re.findall(r'\\?"video_url\\?"\s*:\s*\\?"([^"\\]+(?:\\.[^"\\]*)*)\\?"', body):
-            set_video(raw_vid.replace('\\"', '"'))
+        for pat in (
+            r'"video_url"\s*:\s*"(https?:[^"]+)"',
+            r'\\"video_url\\"\s*:\s*\\"(https?:(?:\\[^"]|[^"\\])+)\\"',
+        ):
+            for raw_vid in re.findall(pat, body):
+                set_video(raw_vid)
+                if video_url:
+                    break
             if video_url:
                 break
 
     if not images and not is_single_video:
-        for raw_disp in re.findall(r'\\?"display_url\\?"\s*:\s*\\?"([^"\\]+(?:\\.[^"\\]*)*)\\?"', body):
-            add_image(raw_disp.replace('\\"', '"'))
+        for pat in (
+            r'"display_url"\s*:\s*"(https?:[^"]+)"',
+            r'\\"display_url\\"\s*:\s*\\"(https?:(?:\\[^"]|[^"\\])+)\\"',
+        ):
+            for raw_disp in re.findall(pat, body):
+                add_image(raw_disp)
 
-    # 3. Extract main EmbeddedMediaImage src from the public embed HTML
+    # 3. Extract <img> tags pointing to Instagram CDN inside embed markup
     if not images and not is_single_video:
-        for img_tag in re.findall(r"<img\b[^>]*EmbeddedMediaImage[^>]*>", body, re.IGNORECASE):
+        for img_tag in re.findall(r"<img\b[^>]*>", body, re.IGNORECASE):
             src_m = re.search(r"""src=["']([^"']+)["']""", img_tag)
-            if src_m:
-                add_image(src_m.group(1))
+            if not src_m:
+                continue
+            cand = src_m.group(1)
+            if "EmbeddedMediaImage" in img_tag or "cdninstagram.com" in cand or "fbcdn.net" in cand:
+                add_image(cand)
 
     if not thumbnail and images:
         thumbnail = images[0].url
@@ -568,7 +640,7 @@ def _extract_instagram_public_embed(url: str) -> dict[str, Any]:
         for img_tag in re.findall(r"<img\b[^>]*EmbeddedMediaImage[^>]*>", body, re.IGNORECASE):
             src_m = re.search(r"""src=["']([^"']+)["']""", img_tag)
             if src_m:
-                cand_t = _unescape_ig_url(src_m.group(1))
+                cand_t = _unescape_meta_url(src_m.group(1))
                 try:
                     validate_cdn_image_url(cand_t)
                     thumbnail = cand_t
@@ -576,7 +648,6 @@ def _extract_instagram_public_embed(url: str) -> dict[str, Any]:
                 except ValueError:
                     pass
 
-    # 4. Extract username & caption from embed markup if still missing
     if not author:
         user_m = re.search(r'class="UsernameText"[^>]*>([^<]+)<', body)
         if user_m:
@@ -598,6 +669,143 @@ def _extract_instagram_public_embed(url: str) -> dict[str, Any]:
         "author": author,
         "thumbnail": thumbnail,
     }
+
+
+def _extract_instagram_public_embed(url: str) -> dict[str, Any]:
+    """Read Instagram's official public embed endpoints (/p/<shortcode>/embed/captioned/ and /embed/)."""
+    match = IG_SHORTCODE_RE.search(url)
+    if not match:
+        return {}
+
+    shortcode = match.group(1)
+    candidates = (
+        f"https://www.instagram.com/p/{shortcode}/embed/captioned/",
+        f"https://www.instagram.com/p/{shortcode}/embed/",
+    )
+
+    for embed_url in candidates:
+        try:
+            resp = httpx.get(
+                embed_url,
+                follow_redirects=True,
+                timeout=15.0,
+                headers={
+                    "User-Agent": BROWSER_USER_AGENT,
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language": "en-US,en;q=0.9",
+                },
+            )
+            logger.info("IG embed fetch %s -> status=%s len=%s", embed_url, resp.status_code, len(resp.text))
+            if resp.status_code != 200:
+                continue
+        except httpx.HTTPError as exc:
+            logger.warning("IG embed error %s: %s", embed_url, exc)
+            continue
+
+        parsed = _parse_instagram_embed_html(resp.text)
+        if parsed.get("images") or parsed.get("video_url"):
+            return parsed
+
+    return {}
+
+
+def _extract_threads_public_embed(url: str) -> dict[str, Any]:
+    """Read Threads' official public /embed page for public photos & videos."""
+    match = THREADS_POST_RE.search(url)
+    if not match:
+        return {}
+
+    user_seg = match.group(1)
+    post_id = match.group(2)
+    base_path = f"/{user_seg}/post/{post_id}" if user_seg else f"/t/{post_id}"
+    embed_urls = (
+        f"https://www.threads.com{base_path}/embed",
+        f"https://www.threads.net{base_path}/embed",
+    )
+
+    for embed_url in embed_urls:
+        try:
+            resp = httpx.get(
+                embed_url,
+                follow_redirects=True,
+                timeout=15.0,
+                headers={
+                    "User-Agent": BROWSER_USER_AGENT,
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language": "en-US,en;q=0.9",
+                },
+            )
+            logger.info("Threads embed fetch %s -> status=%s len=%s", embed_url, resp.status_code, len(resp.text))
+            if resp.status_code != 200:
+                continue
+        except httpx.HTTPError as exc:
+            logger.warning("Threads embed error %s: %s", embed_url, exc)
+            continue
+
+        body = resp.text
+        images: list[ImageItem] = []
+        seen_images: set[str] = set()
+        video_url = ""
+        title = ""
+        author = user_seg.lstrip("@") if user_seg else ""
+
+        def add_image(raw_url: str) -> None:
+            cleaned = _unescape_meta_url(raw_url)
+            if not cleaned or cleaned in seen_images:
+                return
+            if _is_meta_avatar_or_icon(cleaned.lower()):
+                return
+            try:
+                validate_cdn_image_url(cleaned)
+            except ValueError:
+                return
+            seen_images.add(cleaned)
+            images.append(ImageItem(url=cleaned, ext="jpg"))
+
+        def set_video(raw_url: str) -> None:
+            nonlocal video_url
+            if video_url or not raw_url:
+                return
+            cleaned = _unescape_meta_url(raw_url)
+            try:
+                validate_cdn_image_url(cleaned)
+                video_url = cleaned
+            except ValueError:
+                pass
+
+        # 1. Extract <video> / <source> URLs
+        for vid_m in re.findall(r"""<(?:video|source)\b[^>]*src=["']([^"']+)["']""", body, re.IGNORECASE):
+            set_video(vid_m)
+
+        # 2. Extract JSON video_versions / url fields if embedded
+        if not video_url:
+            for raw_vid in re.findall(r'"video_versions"\s*:\s*\[\s*\{[^}]*"url"\s*:\s*"(https?:[^"]+)"', body):
+                set_video(raw_vid)
+
+        # 3. Extract <img> tags pointing to Meta CDN
+        for img_tag in re.findall(r"<img\b[^>]*>", body, re.IGNORECASE):
+            src_m = re.search(r"""src=["']([^"']+)["']""", img_tag)
+            if not src_m:
+                continue
+            cand = src_m.group(1)
+            if "cdninstagram.com" in cand or "fbcdn.net" in cand:
+                add_image(cand)
+
+        # 4. Extract body text preview if present
+        body_m = re.search(r'class="BodyTextContainer"[^>]*>(.*?)</div>', body, re.DOTALL)
+        if body_m:
+            title = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", body_m.group(1)))).strip()
+
+        if video_url or images:
+            return {
+                "images": images if not video_url else [],
+                "video_url": video_url,
+                "title": title,
+                "author": author,
+                "thumbnail": images[0].url if images else "",
+            }
+
+    return {}
 
 
 def _extract_public_opengraph(url: str) -> tuple[list[ImageItem], str]:
@@ -638,8 +846,7 @@ def _extract_public_opengraph(url: str) -> tuple[list[ImageItem], str]:
     for raw_img in tags.get("og:image", []) + tags.get("twitter:image", []):
         if not raw_img or raw_img in seen:
             continue
-        lower_img = raw_img.lower()
-        if any(skip in lower_img for skip in ("rsrc.php", "static.cdninstagram.com/rsrc", "fb_icon")):
+        if _is_meta_avatar_or_icon(raw_img.lower()):
             continue
         try:
             validate_cdn_image_url(raw_img)
@@ -659,6 +866,8 @@ def _should_probe_images(url: str, platform: str, has_video: bool) -> bool:
     if platform == "tiktok" and "/photo/" in lower:
         return True
     if platform == "instagram" and "/p/" in lower:
+        return True
+    if platform == "threads":
         return True
     if platform == "facebook" and any(k in lower for k in ("/photo", "/posts/", "/share/p/", "story_fbid")):
         return True
@@ -755,7 +964,7 @@ def analyze_url(url: str, platform: str) -> MediaAnalysis:
         if not thumbnail and images:
             thumbnail = images[0].url
 
-        # Instagram official public embed fallback (great for public photos, carousels & Reels on cloud IPs)
+        # Instagram official public embed fallback
         if platform == "instagram" and (not has_video or not images):
             embed_data = _extract_instagram_public_embed(resolved_url)
             if embed_data:
@@ -782,6 +991,33 @@ def analyze_url(url: str, platform: str) -> MediaAnalysis:
                 if not author and embed_data.get("author"):
                     author = embed_data["author"]
 
+        # Threads official public embed fallback
+        if platform == "threads" and (not has_video and not images):
+            embed_data = _extract_threads_public_embed(resolved_url)
+            if embed_data:
+                if embed_data.get("images"):
+                    images = embed_data["images"]
+                if embed_data.get("video_url"):
+                    formats.insert(
+                        0,
+                        FormatOption(
+                            format_id="embed_video",
+                            label="MP4 Video gốc Threads (Không watermark)",
+                            ext="mp4",
+                            media_type="video",
+                            has_audio=True,
+                            codec="H.264",
+                            no_watermark=True,
+                        ),
+                    )
+                    has_video = True
+                if not thumbnail and embed_data.get("thumbnail"):
+                    thumbnail = embed_data["thumbnail"]
+                if not title and embed_data.get("title"):
+                    title = embed_data["title"]
+                if not author and embed_data.get("author"):
+                    author = embed_data["author"]
+
         # OpenGraph fallback for public photo posts
         if not has_video and not images and platform in ("facebook", "instagram", "threads", "tiktok"):
             og_images, og_title = _extract_public_opengraph(resolved_url)
@@ -792,6 +1028,7 @@ def analyze_url(url: str, platform: str) -> MediaAnalysis:
                     title = og_title
 
     if not formats and not images:
+        logger.warning("Analyze failed platform=%s url=%s ydl_error=%s", platform, resolved_url, ydl_error)
         raise ValueError(_format_user_error(platform, ydl_error))
 
     if not title:
@@ -812,22 +1049,26 @@ def analyze_url(url: str, platform: str) -> MediaAnalysis:
     )
 
 
-def _download_instagram_embed_video(url: str, tmpdir: Path) -> tuple[Path, str, str]:
-    """Download a validated public Instagram embed video stream to tmpdir."""
-    resolved = _resolve_share_url(url, "instagram")
-    embed_data = _extract_instagram_public_embed(resolved)
+def _download_public_embed_video(url: str, platform: str, tmpdir: Path) -> tuple[Path, str, str]:
+    """Download a validated public Instagram/Threads embed video stream to tmpdir."""
+    resolved = _resolve_share_url(url, platform)
+    if platform == "threads":
+        embed_data = _extract_threads_public_embed(resolved)
+    else:
+        embed_data = _extract_instagram_public_embed(resolved)
+
     video_url = embed_data.get("video_url") or ""
     if not video_url:
-        raise ValueError("Không lấy được luồng video từ trang nhúng công khai của Instagram.")
+        raise ValueError(f"Không lấy được luồng video từ trang nhúng công khai của {platform.capitalize()}.")
 
     validate_cdn_image_url(video_url)
-    out_path = tmpdir / "instagram_video.mp4"
+    out_path = tmpdir / f"{platform}_video.mp4"
     total = 0
 
     with httpx.Client(follow_redirects=True, timeout=30.0) as client:
         with client.stream("GET", video_url, headers={"User-Agent": BROWSER_USER_AGENT}) as resp:
             if resp.status_code != 200:
-                raise ValueError(f"Không thể tải video Instagram (mã lỗi {resp.status_code}).")
+                raise ValueError(f"Không thể tải video (mã lỗi {resp.status_code}).")
             validate_cdn_image_url(str(resp.url))
             with out_path.open("wb") as fh:
                 for chunk in resp.iter_bytes(chunk_size=65536):
@@ -836,7 +1077,7 @@ def _download_instagram_embed_video(url: str, tmpdir: Path) -> tuple[Path, str, 
                         raise ValueError("Dung lượng video vượt quá giới hạn 200MB.")
                     fh.write(chunk)
 
-    title = embed_data.get("title") or embed_data.get("author") or "instagram_video"
+    title = embed_data.get("title") or embed_data.get("author") or f"{platform}_video"
     clean_name = f"{sanitize_filename(title)}.mp4"
     return out_path, clean_name, "video/mp4"
 
@@ -854,11 +1095,11 @@ def download_video_or_audio(
     tmpdir = Path(tempfile.mkdtemp(prefix="smd_"))
 
     try:
+        _, platform = validate_media_url(url)
         if safe_fid == "embed_video":
-            file_path, clean_name, mime_type = _download_instagram_embed_video(url, tmpdir)
+            file_path, clean_name, mime_type = _download_public_embed_video(url, platform, tmpdir)
             return file_path, clean_name, mime_type, tmpdir
 
-        _, platform = validate_media_url(url)
         resolved_url = _resolve_share_url(url, platform)
 
         ydl_opts: dict[str, Any] = {
