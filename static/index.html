@@ -1,85 +1,147 @@
 <!DOCTYPE html>
-<html lang="vi">
+<html lang="vi" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SnapSave Studio — Tải Ảnh & Video Không Watermark</title>
-  <link rel="stylesheet" href="/static/styles.css" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#06080f" />
+  <title>Xiaoline Media — Tải Ảnh &amp; Video Không Watermark</title>
+  <link rel="icon" type="image/png" href="/static/logo.png?v=2" />
+  <link rel="apple-touch-icon" href="/static/logo.png?v=2" />
+  <link rel="stylesheet" href="/static/styles.css?v=2" />
 </head>
 <body>
-  <div class="bg-glow bg-glow-1" aria-hidden="true"></div>
-  <div class="bg-glow bg-glow-2" aria-hidden="true"></div>
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="orb orb-1"></div>
+    <div class="orb orb-2"></div>
+    <div class="orb orb-3"></div>
+    <div class="grid-overlay"></div>
+  </div>
 
   <div class="page">
     <header class="topbar">
-      <div class="brand">
-        <div class="brand-icon" aria-hidden="true">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-            <polyline points="7 10 12 15 17 10" />
-            <line x1="12" y1="15" x2="12" y2="3" />
-          </svg>
+      <a href="/" class="brand" aria-label="Xiaoline Media">
+        <div class="brand-logo-wrap">
+          <img src="/static/logo.png?v=2" alt="Xiaoline Media Logo" class="brand-logo" />
         </div>
-        <div>
-          <span class="brand-name">SnapSave Studio</span>
-          <span class="brand-tag">Local &amp; Self-Hosted</span>
+        <div class="brand-text">
+          <span class="brand-name">Xiaoline Media</span>
+          <span class="brand-tag">Media Downloader Studio</span>
         </div>
-      </div>
+      </a>
 
-      <div id="server-status" class="status-pill" title="Trạng thái máy chủ xử lý media">
-        <span class="status-dot"></span>
-        <span class="status-text">Đang kiểm tra...</span>
+      <div class="topbar-actions">
+        <div id="server-status" class="status-pill" title="Trạng thái máy chủ xử lý media">
+          <span class="status-dot"></span>
+          <span class="status-text">Đang kết nối...</span>
+        </div>
+
+        <button
+          type="button"
+          id="theme-toggle"
+          class="theme-btn"
+          title="Chuyển giao diện Sáng / Tối"
+          aria-label="Chuyển giao diện Sáng / Tối"
+        >
+          <svg class="icon-sun" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2"></path>
+            <path d="M12 20v2"></path>
+            <path d="m4.93 4.93 1.41 1.41"></path>
+            <path d="m17.66 17.66 1.41 1.41"></path>
+            <path d="M2 12h2"></path>
+            <path d="M20 12h2"></path>
+            <path d="m6.34 17.66-1.41 1.41"></path>
+            <path d="m19.07 4.93-1.41 1.41"></path>
+          </svg>
+          <svg class="icon-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+          </svg>
+        </button>
       </div>
     </header>
 
     <main class="container">
       <section class="hero">
-        <h1>Tải ảnh &amp; video mạng xã hội <span class="gradient-text">không dính watermark</span></h1>
+        <div class="eyebrow-pill">
+          <span class="eyebrow-spark" aria-hidden="true">✦</span>
+          <span>Chất lượng gốc Full HD &bull; Không Watermark &bull; Tách MP3</span>
+        </div>
+
+        <h1>
+          Tải ảnh &amp; video<br />
+          <span class="gradient-text">sạch bóng watermark</span>
+        </h1>
+
         <p class="subtitle">
-          Dán đường dẫn công khai từ TikTok, Douyin hoặc Facebook để xem trước và tải về bản gốc chất lượng cao (MP4, MP3, ảnh gốc &amp; album ZIP).
+          Dán đường dẫn công khai từ TikTok, Douyin hoặc Facebook để xem trước và tải về bản gốc sắc nét — hỗ trợ video MP4, âm thanh MP3 và trọn bộ album ảnh ZIP.
         </p>
 
         <div class="platform-pills" id="platform-pills" aria-label="Nền tảng hỗ trợ">
-          <span class="pill" data-platform="tiktok">TikTok</span>
-          <span class="pill" data-platform="douyin">Douyin</span>
-          <span class="pill" data-platform="facebook">Facebook</span>
+          <span class="pill" data-platform="tiktok">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M19.59 6.69a4.83 4.83 0 0 1-3.77-4.25V2h-3.45v13.67a2.89 2.89 0 0 1-5.2 1.74 2.89 2.89 0 0 1 2.31-4.64 2.93 2.93 0 0 1 .88.13V9.4a6.84 6.84 0 0 0-1-.05A6.33 6.33 0 0 0 5 20.1a6.34 6.34 0 0 0 10.86-4.43v-7a8.16 8.16 0 0 0 4.77 1.52v-3.4a4.85 4.85 0 0 1-1-.1z"/>
+            </svg>
+            TikTok
+          </span>
+          <span class="pill" data-platform="douyin">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M16.6 5.82s.51.5 0 0A4.28 4.28 0 0 1 15.54 3h-3.09v12.4a2.59 2.59 0 0 1-2.59 2.5c-1.42 0-2.6-1.16-2.6-2.6 0-1.72 1.66-3.01 3.37-2.48V9.66c-3.45-.46-6.47 2.22-6.47 5.64 0 3.33 2.76 5.7 5.69 5.7 3.14 0 5.69-2.55 5.69-5.7V9.01a7.35 7.35 0 0 0 4.3 1.38V7.3s-1.88.09-3.24-1.48z"/>
+            </svg>
+            Douyin
+          </span>
+          <span class="pill" data-platform="facebook">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M22 12c0-5.52-4.48-10-10-10S2 6.48 2 12c0 4.84 3.44 8.87 8 9.8V15H8v-3h2V9.5C10 7.57 11.57 6 13.5 6H16v3h-2c-.55 0-1 .45-1 1v2h3v3h-3v6.95c5.05-.5 9-4.76 9-9.95z"/>
+            </svg>
+            Facebook
+          </span>
         </div>
 
-        <form id="analyze-form" class="search-card" novalidate>
-          <div class="input-wrap">
-            <span id="detected-badge" class="detected-badge hidden"></span>
-            <input
-              id="url-input"
-              type="text"
-              inputmode="url"
-              autocomplete="off"
-              spellcheck="false"
-              placeholder="Dán link TikTok, Douyin hoặc Facebook vào đây..."
-              aria-label="Đường dẫn bài viết mạng xã hội"
-              required
-            />
-            <button type="button" id="paste-btn" class="icon-btn" title="Dán từ bộ nhớ tạm">
-              Dán link
-            </button>
-            <button type="button" id="clear-btn" class="icon-btn hidden" title="Xóa đường dẫn" aria-label="Xóa">
-              ✕
+        <form id="analyze-form" class="search-shell" novalidate>
+          <div class="search-card">
+            <div class="input-wrap">
+              <span id="detected-badge" class="detected-badge hidden"></span>
+              <input
+                id="url-input"
+                type="text"
+                inputmode="url"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="Dán link TikTok, Douyin hoặc Facebook vào đây..."
+                aria-label="Đường dẫn bài viết mạng xã hội"
+                required
+              />
+              <button type="button" id="paste-btn" class="icon-btn" title="Dán từ bộ nhớ tạm">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect width="8" height="4" x="8" y="2" rx="1" ry="1"></rect>
+                  <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"></path>
+                </svg>
+                <span>Dán</span>
+              </button>
+              <button type="button" id="clear-btn" class="icon-btn icon-only hidden" title="Xóa đường dẫn" aria-label="Xóa">
+                ✕
+              </button>
+            </div>
+            <button type="submit" id="analyze-btn" class="primary-btn">
+              <span class="btn-label">Lấy link tải</span>
+              <svg class="btn-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 12h14"></path>
+                <path d="m12 5 7 7-7 7"></path>
+              </svg>
+              <span class="spinner hidden" aria-hidden="true"></span>
             </button>
           </div>
-          <button type="submit" id="analyze-btn" class="primary-btn">
-            <span class="btn-label">Lấy link tải</span>
-            <span class="spinner hidden" aria-hidden="true"></span>
-          </button>
         </form>
 
         <div id="ffmpeg-hint" class="info-banner hidden">
-          <strong>Gợi ý:</strong> Máy hiện chưa cài <code>FFmpeg</code> — vẫn tải tốt video MP4 gốc không watermark &amp; âm thanh M4A. Cài thêm <code>FFmpeg</code> (xem hướng dẫn trong README) để mở khóa ghép video Full HD tách tiếng và chuyển đổi sang MP3.
+          <strong>Gợi ý:</strong> Máy chủ hiện chưa bật <code>FFmpeg</code> — vẫn tải tốt video MP4 gốc không watermark &amp; âm thanh M4A.
         </div>
 
         <div id="error-box" class="error-box hidden" role="alert"></div>
       </section>
 
       <section id="result-section" class="result-section hidden" aria-live="polite">
-        <div class="result-card">
+        <div class="result-card glass-panel">
           <div class="media-preview">
             <div class="thumb-wrap">
               <img id="result-thumb" alt="Ảnh xem trước" />
@@ -127,27 +189,47 @@
       </section>
 
       <section class="features-grid" aria-label="Tính năng nổi bật">
-        <article class="feature-card">
-          <div class="feature-icon">✦</div>
+        <article class="feature-card glass-panel">
+          <div class="feature-icon accent-violet">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polygon points="23 7 16 12 23 17 23 7"></polygon>
+              <rect width="15" height="14" x="1" y="5" rx="2" ry="2"></rect>
+            </svg>
+          </div>
           <h4>Video gốc sạch watermark</h4>
-          <p>Tự động ưu tiên luồng video gốc MP4 (H.264/HD) từ TikTok, Douyin và Facebook Watch, sẵn sàng đưa thẳng vào CapCut hoặc thiết bị di động.</p>
+          <p>Tự động chọn luồng MP4 chuẩn H.264 / Full HD từ TikTok, Douyin và Facebook — sẵn sàng đưa thẳng vào CapCut hoặc iPhone.</p>
         </article>
-        <article class="feature-card">
-          <div class="feature-icon">♫</div>
-          <h4>Tách âm thanh nhanh</h4>
-          <p>Hỗ trợ tải riêng tệp âm thanh MP3/M4A từ video công khai để sao lưu nhạc nền hoặc giọng nói.</p>
+
+        <article class="feature-card glass-panel">
+          <div class="feature-icon accent-cyan">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M9 18V5l12-2v13"></path>
+              <circle cx="6" cy="18" r="3"></circle>
+              <circle cx="18" cy="16" r="3"></circle>
+            </svg>
+          </div>
+          <h4>Tách âm thanh chất lượng cao</h4>
+          <p>Trích xuất riêng nhạc nền hoặc giọng nói sang MP3 192kbps chỉ với một chạm, gọn nhẹ cho công việc dựng video.</p>
         </article>
-        <article class="feature-card">
-          <div class="feature-icon">▣</div>
-          <h4>Hỗ trợ ảnh &amp; album</h4>
-          <p>Tự động nhận diện bài đăng ảnh hoặc slideshow nhiều ảnh và hỗ trợ tải lẻ từng tấm hoặc nén toàn bộ thành tệp ZIP.</p>
+
+        <article class="feature-card glass-panel">
+          <div class="feature-icon accent-rose">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect width="18" height="18" x="3" y="3" rx="2" ry="2"></rect>
+              <circle cx="9" cy="9" r="2"></circle>
+              <path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"></path>
+            </svg>
+          </div>
+          <h4>Tải ảnh &amp; trọn bộ album ZIP</h4>
+          <p>Hỗ trợ bài đăng ảnh và slideshow TikTok / Douyin Note — xem trước sắc nét, tải lẻ từng tấm hoặc nén tất cả thành ZIP.</p>
         </article>
       </section>
     </main>
 
     <footer class="footer">
+      <div class="footer-brand">&copy; Xiaoline Media</div>
       <p>
-        Chỉ hỗ trợ nội dung <strong>công khai (Public)</strong>. Vui lòng tôn trọng bản quyền tác giả và điều khoản sử dụng của các nền tảng — khuyến nghị dùng cho mục đích sao lưu cá nhân hoặc tái sử dụng nội dung do chính bạn tạo ra.
+        Chỉ hỗ trợ nội dung <strong>công khai (Public)</strong>. Vui lòng tôn trọng bản quyền tác giả và điều khoản sử dụng của các nền tảng.
       </p>
     </footer>
   </div>

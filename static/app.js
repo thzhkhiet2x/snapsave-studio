@@ -1,6 +1,10 @@
 (() => {
-  const HISTORY_KEY = "snapsave_studio_history_v1";
+  const HISTORY_KEY = "xiaoline_media_history_v1";
+  const THEME_KEY = "xiaoline_media_theme_v1";
   const MAX_HISTORY = 9;
+
+  const themeToggle = document.getElementById("theme-toggle");
+  const themeColorMeta = document.querySelector('meta[name="theme-color"]');
 
   const form = document.getElementById("analyze-form");
   const urlInput = document.getElementById("url-input");
@@ -515,7 +519,39 @@
     showToast("Đã xóa lịch sử phân tích");
   });
 
+  function applyTheme(theme) {
+    const resolved = theme === "light" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", resolved);
+    if (themeColorMeta) {
+      themeColorMeta.setAttribute("content", resolved === "light" ? "#f4f6fb" : "#06080f");
+    }
+    try {
+      localStorage.setItem(THEME_KEY, resolved);
+    } catch (_) {
+      // ignore storage errors
+    }
+  }
+
+  function initTheme() {
+    let saved = "dark";
+    try {
+      const stored = localStorage.getItem(THEME_KEY);
+      if (stored === "light" || stored === "dark") saved = stored;
+    } catch (_) {
+      saved = "dark";
+    }
+    applyTheme(saved);
+  }
+
+  if (themeToggle) {
+    themeToggle.addEventListener("click", () => {
+      const current = document.documentElement.getAttribute("data-theme") || "dark";
+      applyTheme(current === "dark" ? "light" : "dark");
+    });
+  }
+
   // Init
+  initTheme();
   updatePlatformHighlight();
   renderHistory();
   checkHealth();
