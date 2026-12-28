@@ -38,11 +38,8 @@
 
   const PLATFORM_NAMES = {
     tiktok: "TikTok",
-    instagram: "Instagram",
+    douyin: "Douyin",
     facebook: "Facebook",
-    threads: "Threads",
-    youtube: "YouTube",
-    x: "X / Twitter",
   };
 
   function showToast(message) {
@@ -70,16 +67,20 @@
     if (spinner) spinner.classList.toggle("hidden", !isLoading);
   }
 
+  function extractUrlFromText(raw) {
+    if (!raw) return "";
+    const m = raw.match(/https?:\/\/[^\s<>"')\]]+/i);
+    return m ? m[0].replace(/[.,;!?)\\]+$/, "") : raw.trim();
+  }
+
   function detectClientPlatform(raw) {
-    if (!raw) return null;
+    const clean = extractUrlFromText(raw);
+    if (!clean) return null;
     try {
-      const host = new URL(raw.trim()).hostname.toLowerCase();
-      if (host.includes("tiktok.com") || host.includes("douyin.com")) return "tiktok";
-      if (host.includes("instagram.com") || host.includes("instagr.am")) return "instagram";
+      const host = new URL(clean).hostname.toLowerCase();
+      if (host.includes("douyin.com") || host.includes("iesdouyin.com")) return "douyin";
+      if (host.includes("tiktok.com")) return "tiktok";
       if (host.includes("facebook.com") || host.includes("fb.watch") || host.includes("fb.com")) return "facebook";
-      if (host.includes("threads.net") || host.includes("threads.com")) return "threads";
-      if (host.includes("youtube.com") || host.includes("youtu.be")) return "youtube";
-      if (host.includes("x.com") || host.includes("twitter.com")) return "x";
     } catch (_) {
       return null;
     }
@@ -497,9 +498,9 @@
 
   form.addEventListener("submit", (event) => {
     event.preventDefault();
-    const raw = urlInput.value.trim();
+    const raw = extractUrlFromText(urlInput.value);
     if (!raw) {
-      showError("Vui lòng dán đường dẫn TikTok, Instagram hoặc Facebook.");
+      showError("Vui lòng dán đường dẫn TikTok, Douyin hoặc Facebook.");
       urlInput.focus();
       return;
     }
