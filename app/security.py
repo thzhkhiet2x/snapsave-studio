@@ -17,33 +17,23 @@ ALLOWED_MEDIA_DOMAINS: dict[str, tuple[str, ...]] = {
         "vm.tiktok.com",
         "vt.tiktok.com",
         "m.tiktok.com",
-        "douyin.com",
     ),
-    "instagram": (
-        "instagram.com",
-        "instagr.am",
+    "douyin": (
+        "douyin.com",
+        "v.douyin.com",
+        "iesdouyin.com",
+        "m.douyin.com",
     ),
     "facebook": (
         "facebook.com",
         "fb.watch",
         "fb.com",
     ),
-    "threads": (
-        "threads.net",
-        "threads.com",
-    ),
-    "youtube": (
-        "youtube.com",
-        "youtu.be",
-    ),
-    "x": (
-        "x.com",
-        "twitter.com",
-    ),
 }
 
-# Allowed image/thumbnail CDN hosts for proxying & image downloads (prevents SSRF)
+# Allowed image/video CDN hosts for proxying & direct downloads (prevents SSRF)
 ALLOWED_CDN_SUFFIXES: tuple[str, ...] = (
+    # TikTok
     "tiktokcdn.com",
     "tiktokcdn-us.com",
     "tiktokcdn-eu.com",
@@ -55,17 +45,35 @@ ALLOWED_CDN_SUFFIXES: tuple[str, ...] = (
     "muscdn.com",
     "byteimg.com",
     "tiktok.com",
-    "cdninstagram.com",
-    "instagram.com",
+    # Douyin
+    "douyin.com",
+    "iesdouyin.com",
+    "douyinpic.com",
+    "douyinvod.com",
+    "douyincdn.com",
+    "snssdk.com",
+    "amemv.com",
+    "zjcdn.com",
+    "ibytedtos.com",
+    "pstatp.com",
+    "ixigua.com",
+    "bytedance.com",
+    "bytegecko.com",
+    "bytefcdn.com",
+    # Facebook
     "fbcdn.net",
     "fbsbx.com",
     "facebook.com",
-    "ytimg.com",
-    "ggpht.com",
-    "twimg.com",
 )
 
 FORMAT_ID_RE = re.compile(r"^[a-zA-Z0-9._+\-/]+$")
+URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>\"'\)\]]+")
+
+
+def extract_first_url(raw_text: str) -> str:
+    """Extract the first HTTP(S) URL from text (handles Douyin/TikTok/iOS Share Sheet caption + link)."""
+    m = URL_IN_TEXT_RE.search(raw_text or "")
+    return m.group(0).rstrip(".,;!?)") if m else (raw_text or "").strip()
 
 
 def _host_matches(hostname: str, suffix: str) -> bool:
@@ -85,7 +93,7 @@ def detect_platform(hostname: str) -> str | None:
 def _ensure_public_host(hostname: str) -> None:
     """Block literal private IPs and hosts resolving to non-global addresses."""
     try:
-        ip = ipaddress.ip_address(hostname)
+        ipaddress.ip_address(hostname)
         raise ValueError("Không hỗ trợ địa chỉ IP trực tiếp.")
     except ValueError as exc:
         if "Không hỗ trợ" in str(exc):
@@ -107,14 +115,14 @@ def _ensure_public_host(hostname: str) -> None:
 
 
 def validate_media_url(raw_url: str) -> tuple[str, str]:
-    """Validate and normalize a user-submitted social media URL.
+    """Validate and normalize a user-submitted social media URL (or text containing one).
 
     Returns (clean_url, platform_key).
     """
     if not raw_url or not isinstance(raw_url, str):
         raise ValueError("Vui lòng nhập đường dẫn video hoặc ảnh.")
 
-    url = raw_url.strip()
+    url = extract_first_url(raw_url)
     if len(url) > 2048:
         raise ValueError("Đường dẫn quá dài.")
 
@@ -134,7 +142,7 @@ def validate_media_url(raw_url: str) -> tuple[str, str]:
     platform = detect_platform(parsed.hostname)
     if not platform:
         raise ValueError(
-            "Nền tảng chưa được hỗ trợ. Hiện hỗ trợ TikTok, Instagram, Facebook, Threads, YouTube và X."
+            "Nền tảng chưa được hỗ trợ. Hiện hỗ trợ TikTok, Douyin và Facebook."
         )
 
     _ensure_public_host(parsed.hostname)
@@ -142,7 +150,7 @@ def validate_media_url(raw_url: str) -> tuple[str, str]:
 
 
 def validate_cdn_image_url(raw_url: str) -> str:
-    """Validate a CDN URL before proxying or downloading an image."""
+    """Validate a CDN URL before proxying or downloading media."""
     if not raw_url or not isinstance(raw_url, str):
         raise ValueError("Đường dẫn ảnh không hợp lệ.")
 
@@ -158,14 +166,14 @@ def validate_cdn_image_url(raw_url: str) -> str:
         raise ValueError("Đường dẫn ảnh không được phép.")
 
     if not any(_host_matches(parsed.hostname, s) for s in ALLOWED_CDN_SUFFIXES):
-        raise ValueError("Nguồn ảnh không nằm trong danh sách CDN được phép.")
+        raise ValueError("Nguồn media không nằm trong danh sách CDN được phép.")
 
     _ensure_public_host(parsed.hostname)
     return url
 
 
 def validate_public_http_url(raw_url: str) -> str:
-    """Validate an external HTTPS/HTTP URL returned by a trusted API (blocks private/internal hosts)."""
+    """Validate an external HTTPS/HTTP URL (blocks private/internal hosts)."""
     if not raw_url or not isinstance(raw_url, str):
         raise ValueError("Đường dẫn tải về không hợp lệ.")
 

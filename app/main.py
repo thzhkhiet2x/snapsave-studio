@@ -1,16 +1,13 @@
-"""FastAPI application for the Social Media Downloader web app."""
+"""FastAPI application for SnapSave Studio (TikTok, Douyin, Facebook)."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
-import re
 import shutil
 from pathlib import Path
 from typing import Literal
 from urllib.parse import quote
-
-logging.basicConfig(level=logging.INFO)
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -24,7 +21,6 @@ from .extractor import (
     build_images_zip,
     download_video_or_audio,
     fetch_cdn_image,
-    has_rapidapi_config,
 )
 from .security import (
     RateLimiter,
@@ -33,12 +29,14 @@ from .security import (
     validate_media_url,
 )
 
+logging.basicConfig(level=logging.INFO)
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"
 
 app = FastAPI(
-    title="SnapSave Studio — Tải Ảnh & Video Mạng Xã Hội",
-    version="1.0.0",
+    title="SnapSave Studio — Tải Ảnh & Video TikTok, Douyin, Facebook",
+    version="1.2.0",
 )
 
 analyze_limiter = RateLimiter(max_requests=30, window_seconds=60)
@@ -46,11 +44,11 @@ download_limiter = RateLimiter(max_requests=15, window_seconds=60)
 
 
 class AnalyzeRequest(BaseModel):
-    url: str = Field(..., min_length=8, max_length=2048)
+    url: str = Field(..., min_length=8, max_length=4096)
 
 
 class DownloadRequest(BaseModel):
-    url: str = Field(..., min_length=8, max_length=2048)
+    url: str = Field(..., min_length=8, max_length=4096)
     format_id: str | None = Field(default="best_nowm", max_length=64)
     media_type: Literal["video", "audio"] = "video"
 
@@ -62,15 +60,6 @@ class ZipImagesRequest(BaseModel):
 
 class ShortcutRequest(BaseModel):
     url: str = Field(..., min_length=8, max_length=4096)
-
-
-URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>\"'\)\]]+")
-
-
-def _extract_first_url(raw_text: str) -> str:
-    """Extract the first HTTP(S) URL from text (handles iOS Share Sheet caption + link)."""
-    m = URL_IN_TEXT_RE.search(raw_text or "")
-    return m.group(0).rstrip(".,;!?)") if m else (raw_text or "").strip()
 
 
 def _client_ip(request: Request) -> str:
@@ -95,7 +84,6 @@ async def health_check() -> dict[str, object]:
     return {
         "status": "ok",
         "has_ffmpeg": HAS_FFMPEG,
-        "has_rapidapi": has_rapidapi_config(),
     }
 
 
@@ -200,9 +188,8 @@ async def api_download_zip(payload: ZipImagesRequest, request: Request) -> FileR
 async def _handle_shortcut_download(raw_input: str, request: Request) -> Response:
     """One-step endpoint designed for Apple Shortcuts (iOS Share Sheet -> Save to Photos)."""
     _enforce_rate_limit(request, download_limiter)
-    extracted = _extract_first_url(raw_input)
     try:
-        clean_url, platform = validate_media_url(extracted)
+        clean_url, platform = validate_media_url(raw_input)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -256,7 +243,7 @@ async def _handle_shortcut_download(raw_input: str, request: Request) -> Respons
             },
         )
 
-    # 3. Multi-photo album -> return ZIP archive (Apple Shortcuts can Extract Archive -> Save to Photos)
+    # 3. Multi-photo album -> return ZIP archive (Apple Shortcuts extracts -> Save to Photos)
     if len(analysis.images) > 1:
         try:
             zip_path, zip_name, tmpdir = await build_images_zip(
